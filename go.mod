@@ -3,7 +3,7 @@ module github.com/dracory/nodestore
 go 1.27.0
 
 require (
-	github.com/dracory/entitystore v1.24.0
+	github.com/dracory/entitystore v1.26.0
 	github.com/dromara/carbon/v2 v2.7.1
 	modernc.org/sqlite v1.63.0
 )
