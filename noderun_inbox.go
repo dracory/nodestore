@@ -375,24 +375,27 @@ func (s *EntityInboxStore) saveInboxItemOn(st entitystore.StoreInterface, ctx co
 	}
 	if autocommit {
 		// Autocommit saves are not inside the caller's write-set, but the
-		// entity row and its required attributes are still one logical inbox
-		// row. Keep them atomic; otherwise a crash or attribute failure can
-		// leave a corrupt entity with no sequence/payload that recovery cannot
-		// interpret.
+		// inbox row and its arrival journal are still one logical transition.
+		// Keep them atomic; otherwise a journal failure can persist an
+		// authoritative inbox row with no root instance or arrived event.
 		if err := st.Transaction(ctx, func(txStore entitystore.StoreInterface) error {
-			return createInboxRow(txStore)
+			if err := createInboxRow(txStore); err != nil {
+				return err
+			}
+			if jw := s.journalWriterFor(txStore); jw != nil {
+				return jw.journalArrive(ctx, item, item.EnqueuedAt)
+			}
+			return nil
 		}); err != nil {
 			return err
 		}
-	} else if err := createInboxRow(st); err != nil {
+		return nil
+	}
+	if err := createInboxRow(st); err != nil {
 		return err
 	}
 	if jw := s.journalWriterFor(st); jw != nil {
-		if err := jw.journalArrive(ctx, item, item.EnqueuedAt); err != nil && autocommit {
-			// Autocommit: a journal failure is reported but does not
-			// fail the hop. In write-sets the caller surfaces the error.
-			log.Printf("warning: traveller journal arrival failed for inbox entity %s: %v", item.ID, err)
-		} else if err != nil {
+		if err := jw.journalArrive(ctx, item, item.EnqueuedAt); err != nil {
 			return fmt.Errorf("failed to journal inbox arrival in write-set: %w", err)
 		}
 	}

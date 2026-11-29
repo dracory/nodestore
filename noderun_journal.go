@@ -133,6 +133,58 @@ func (o JournalOptions) eventEnabled(eventType string) bool {
 	}
 }
 
+// Traveller identity metadata is engine-owned. The payload envelope ID remains
+// unique per edge clone; these keys carry the journal's logical instance IDs
+// through the same payload so persistence and fan-out do not change delivery
+// semantics.
+const (
+	TravelInstanceMetaKey       = "travellerInstanceId"
+	TravelParentInstanceMetaKey = "travellerParentInstanceId"
+)
+
+// TravelInstanceID returns the logical traveller instance ID stamped by the
+// engine. Older payloads have no stamp; callers may fall back to the envelope
+// ID for compatibility with pre-journal rows.
+func TravelInstanceID(p MessageInterface) string {
+	if p == nil || p.GetMetadata() == nil {
+		return ""
+	}
+	s, _ := p.GetMetadata()[TravelInstanceMetaKey].(string)
+	return s
+}
+
+// SetTravelInstanceID stamps the logical traveller instance ID on a payload.
+func SetTravelInstanceID(p MessageInterface, id string) {
+	if p == nil {
+		return
+	}
+	if p.GetMetadata() == nil {
+		p.SetMetadata(map[string]interface{}{})
+	}
+	p.GetMetadata()[TravelInstanceMetaKey] = id
+}
+
+// TravelParentInstanceID returns the primary logical parent used to inherit a
+// child's root. Additional join parents are represented by lineage edges.
+func TravelParentInstanceID(p MessageInterface) string {
+	if p == nil || p.GetMetadata() == nil {
+		return ""
+	}
+	s, _ := p.GetMetadata()[TravelParentInstanceMetaKey].(string)
+	return s
+}
+
+// SetTravelParentInstanceID stamps the child's primary logical parent.
+func SetTravelParentInstanceID(p MessageInterface, id string) {
+	if p == nil {
+		return
+	}
+	if p.GetMetadata() == nil {
+		p.SetMetadata(map[string]interface{}{})
+	}
+	p.GetMetadata()[TravelParentInstanceMetaKey] = id
+}
+
 // JournalEmitted is one downstream child offered during a slice.
 type JournalEmitted struct {
 	ToNodeID   string
@@ -273,6 +325,17 @@ func (w entityJournalWriter) setInstanceState(ctx context.Context, id, state, cl
 	if id == "" {
 		return nil
 	}
+	// Terminal-state transitions are attribute writes, so the entity row does
+	// not age by itself. Touch the row as part of the same transition: journal
+	// retention measures instance age from the last state transition, not from
+	// creation or an unrelated attribute write.
+	if entity, err := w.st.EntityFindByID(ctx, id); err != nil {
+		return err
+	} else if entity != nil && entity.GetType() == journalInstanceEntityType {
+		if err := w.st.EntityUpdate(ctx, entity.SetUpdatedAt(at)); err != nil {
+			return err
+		}
+	}
 	return w.st.AttributesSet(ctx, id, map[string]string{
 		"state":            state,
 		"claim_owner":      claimOwner,
@@ -374,13 +437,21 @@ func (w entityJournalWriter) journalArrive(ctx context.Context, item *RunInboxIt
 	if item == nil || item.Payload == nil {
 		return nil
 	}
-	instanceID := item.Payload.GetID()
+	instanceID := TravelInstanceID(item.Payload)
+	if instanceID == "" {
+		// Compatibility with rows produced before the explicit traveller ID:
+		// the old journal used the envelope ID as the instance ID.
+		instanceID = item.Payload.GetID()
+	}
 	if instanceID == "" {
 		return nil
 	}
 	// A recorded parent with no instance entity is a phantom reference —
-	// the instance is a root.
-	parentID := ParentMsgID(item.Payload)
+	// the instance is a root. Legacy payloads only have parentMsgId.
+	parentID := TravelParentInstanceID(item.Payload)
+	if parentID == "" {
+		parentID = ParentMsgID(item.Payload)
+	}
 	rootID := instanceID
 	if parentID != "" {
 		resolved, err := w.instanceRoot(ctx, parentID)
@@ -489,10 +560,17 @@ func (s *EntityInboxStore) JournalReleased(workflowID, instanceID, nodeID, runne
 func (w entityJournalWriter) RecordJournalSlice(ctx context.Context, slice *JournalSlice) error {
 	nowText := formatPortableSQLTime(time.Now().UTC())
 	input := slice.InstanceID
+	inputRoot, err := w.instanceRoot(ctx, input)
+	if err != nil {
+		return fmt.Errorf("journal input root: %w", err)
+	}
+	if inputRoot == "" {
+		inputRoot = input
+	}
 
 	if slice.InputClaimed && input != "" {
 		if err := w.recordEvent(ctx, map[string]string{
-			"instance_id": input, "root_id": input, "workflow_id": slice.WorkflowID,
+			"instance_id": input, "root_id": inputRoot, "workflow_id": slice.WorkflowID,
 			"event_type": eventClaimed, "to_node_id": slice.NodeID, "runner_id": slice.RunnerID,
 			"created_at": nowText,
 		}); err != nil {
@@ -503,47 +581,88 @@ func (w entityJournalWriter) RecordJournalSlice(ctx context.Context, slice *Jour
 		}
 	}
 
+	parents := make([]string, 0, 1+len(slice.Parked))
+	if input != "" {
+		parents = append(parents, input)
+	}
+	for _, parkedID := range slice.Parked {
+		if parkedID != "" && parkedID != input {
+			parents = append(parents, parkedID)
+		}
+	}
+	manyToOne := len(parents) > 1
 	emittedCount := len(slice.Emitted)
+
 	for i, em := range slice.Emitted {
 		childID := em.InstanceID
 		if childID == "" {
 			continue
 		}
-		parentID := em.ParentID
-		edgeType := ""
 		switch {
+		case manyToOne:
+			for ordinal, parentID := range parents {
+				if err := w.addEdge(ctx, parentID, childID, edgeJoinInput, slice.WorkflowID, nowText, int64(ordinal)); err != nil {
+					return fmt.Errorf("journal join-input edge: %w", err)
+				}
+				parentRoot, err := w.instanceRoot(ctx, parentID)
+				if err != nil {
+					return fmt.Errorf("journal parent root: %w", err)
+				}
+				if parentRoot == "" {
+					parentRoot = parentID
+				}
+				if err := w.recordEvent(ctx, map[string]string{
+					"instance_id": parentID, "root_id": parentRoot, "workflow_id": slice.WorkflowID,
+					"event_type": eventDeparted, "from_node_id": slice.NodeID, "to_node_id": em.ToNodeID,
+					"port": em.Port, "runner_id": slice.RunnerID, "created_at": nowText,
+				}); err != nil {
+					return fmt.Errorf("journal departed event: %w", err)
+				}
+			}
 		case input != "":
-			parentID = input
+			edgeType := edgeTransform
 			if emittedCount > 1 {
 				edgeType = edgeCopy
-			} else {
-				edgeType = edgeTransform
 			}
-		case parentID != "":
-			edgeType = edgeSynthesized
-		}
-		if err := w.addEdge(ctx, parentID, childID, edgeType, slice.WorkflowID, nowText, int64(i)); err != nil {
-			return fmt.Errorf("journal lineage edge: %w", err)
-		}
-		for ordinal, parkedID := range slice.Parked {
-			if parkedID == "" || parkedID == parentID {
-				continue
+			if err := w.addEdge(ctx, input, childID, edgeType, slice.WorkflowID, nowText, int64(i)); err != nil {
+				return fmt.Errorf("journal lineage edge: %w", err)
 			}
-			if err := w.addEdge(ctx, parkedID, childID, edgeJoinInput, slice.WorkflowID, nowText, int64(ordinal)); err != nil {
-				return fmt.Errorf("journal join-input edge: %w", err)
-			}
-			if err := w.setInstanceState(ctx, parkedID, instanceStateCompleted, "", "", nowText); err != nil {
-				return fmt.Errorf("journal parked instance consume: %w", err)
-			}
-		}
-		if parentID != "" {
 			if err := w.recordEvent(ctx, map[string]string{
-				"instance_id": parentID, "root_id": "", "workflow_id": slice.WorkflowID,
+				"instance_id": input, "root_id": inputRoot, "workflow_id": slice.WorkflowID,
 				"event_type": eventDeparted, "from_node_id": slice.NodeID, "to_node_id": em.ToNodeID,
 				"port": em.Port, "runner_id": slice.RunnerID, "created_at": nowText,
 			}); err != nil {
 				return fmt.Errorf("journal departed event: %w", err)
 			}
+		case em.ParentID != "":
+			if err := w.addEdge(ctx, em.ParentID, childID, edgeSynthesized, slice.WorkflowID, nowText, int64(i)); err != nil {
+				return fmt.Errorf("journal synthesized edge: %w", err)
+			}
+		}
+	}
+
+	// A join consumes all parked inputs in the same committed slice. Record
+	// their terminal event once, not once per emitted child.
+	for _, parkedID := range slice.Parked {
+		if parkedID == "" || parkedID == input {
+			continue
+		}
+		parkedRoot, err := w.instanceRoot(ctx, parkedID)
+		if err != nil {
+			return fmt.Errorf("journal parked root: %w", err)
+		}
+		if parkedRoot == "" {
+			parkedRoot = parkedID
+		}
+		if err := w.recordEvent(ctx, map[string]string{
+			"instance_id": parkedID, "root_id": parkedRoot, "workflow_id": slice.WorkflowID,
+			"event_type": eventCompleted, "to_node_id": slice.NodeID, "runner_id": slice.RunnerID,
+			"created_at": nowText,
+		}); err != nil {
+			return fmt.Errorf("journal parked outcome event: %w", err)
+		}
+		if err := w.setInstanceState(ctx, parkedID, instanceStateCompleted, "", "", nowText); err != nil {
+			return fmt.Errorf("journal parked instance consume: %w", err)
 		}
 	}
 
@@ -559,7 +678,7 @@ func (w entityJournalWriter) RecordJournalSlice(ctx context.Context, slice *Jour
 			state = instanceStateParked
 		}
 		if err := w.recordEvent(ctx, map[string]string{
-			"instance_id": input, "root_id": input, "workflow_id": slice.WorkflowID,
+			"instance_id": input, "root_id": inputRoot, "workflow_id": slice.WorkflowID,
 			"event_type": eventType, "to_node_id": slice.NodeID, "runner_id": slice.RunnerID,
 			"reason": reason, "created_at": nowText,
 		}); err != nil {
@@ -587,9 +706,15 @@ func (s *EntityInboxStore) journalSliceRecorder(slice *JournalSlice) func(ctx co
 	}
 }
 
-// SweepJournal deletes journal history older than the retention window:
-// events past the window, edges whose endpoints have aged out, and
-// terminal-state instances past the window.
+// JournalSweepBatchSize bounds one retention pass. The engine calls the sweep
+// periodically, so each invocation removes at most this many entities per type
+// instead of turning a large expired history into one unbounded delete loop.
+const JournalSweepBatchSize = 500
+
+// SweepJournal deletes one bounded batch of expired journal history:
+// events and edges by entity creation time, and terminal-state instances by
+// the last journal state transition (the entity row is touched on every state
+// transition for this reason).
 func (s *EntityInboxStore) SweepJournal(ctx context.Context) error {
 	opts := s.currentJournalOptions()
 	cutoff := formatPortableSQLTime(time.Now().UTC().Add(-opts.Retention))
@@ -598,7 +723,8 @@ func (s *EntityInboxStore) SweepJournal(ctx context.Context) error {
 	for _, entityType := range []string{journalEventEntityType, journalEdgeEntityType} {
 		entities, err := s.store.EntityList(ctx, entitystore.EntityQuery().
 			WithEntityType(entityType).
-			WithCreatedAtLte(cutoff))
+			WithCreatedAtLte(cutoff).
+			WithLimit(JournalSweepBatchSize))
 		if err != nil {
 			return fmt.Errorf("journal sweep list %s: %w", entityType, err)
 		}
@@ -610,7 +736,8 @@ func (s *EntityInboxStore) SweepJournal(ctx context.Context) error {
 	}
 	instances, err := s.store.EntityList(ctx, entitystore.EntityQuery().
 		WithEntityType(journalInstanceEntityType).
-		WithUpdatedAtLte(cutoff))
+		WithUpdatedAtLte(cutoff).
+		WithLimit(JournalSweepBatchSize))
 	if err != nil {
 		return fmt.Errorf("journal sweep list instances: %w", err)
 	}
@@ -627,6 +754,38 @@ func (s *EntityInboxStore) SweepJournal(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// ParkedJournalInstances returns persisted parked input instances grouped by
+// the node where they were parked. Engines use this to recover join lineage
+// after a runner restart; delivery remains inbox-authoritative — this is only
+// the observability map.
+func (s *EntityInboxStore) ParkedJournalInstances(ctx context.Context, workflowID string) (map[string][]string, error) {
+	out := map[string][]string{}
+	if s == nil || s.store == nil || workflowID == "" {
+		return out, nil
+	}
+	entities, err := s.store.EntityListByAttribute(ctx, journalInstanceEntityType, "workflow_id", workflowID)
+	if err != nil {
+		return nil, fmt.Errorf("journal parked list: %w", err)
+	}
+	for _, entity := range entities {
+		state, _, err := s.store.AttributeGetString(ctx, entity.ID(), "state")
+		if err != nil {
+			return nil, fmt.Errorf("journal parked state %s: %w", entity.ID(), err)
+		}
+		if state != instanceStateParked {
+			continue
+		}
+		nodeID, _, err := s.store.AttributeGetString(ctx, entity.ID(), "location_node_id")
+		if err != nil {
+			return nil, fmt.Errorf("journal parked location %s: %w", entity.ID(), err)
+		}
+		if nodeID != "" {
+			out[nodeID] = append(out[nodeID], entity.ID())
+		}
+	}
+	return out, nil
 }
 
 // deleteWorkflowJournal cascades journal entities on workflow deletion —
