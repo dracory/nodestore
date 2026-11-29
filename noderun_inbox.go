@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dracory/entitystore"
@@ -228,6 +229,12 @@ type EntityInboxStore struct {
 	sqlDB  *sql.DB
 	driver string
 	shared *entityInboxSharedState
+	// travellerExecution marks the Phase-2 authoritative-location view: new
+	// saves write journal-instance queue fields while loads/claims still
+	// recognize legacy inbox entities during the approved drain cutover.
+	// Atomic because the engine flips the cutover switch on a live base
+	// store; views copy the value at construction.
+	travellerExecution atomic.Bool
 	// journal holds this store view's traveller-journal options.
 	// Enabled=false means no journal entities are written. journalMu
 	// protects the legacy mutable SetJournalOptions API; per-traversal
@@ -312,8 +319,8 @@ func (s *EntityInboxStore) pacedEnqueueMs() int64 {
 
 // entityInboxStatus reads the status attribute of one inbox entity
 // inside whichever store handle the caller holds (pool or write-set tx).
-func entityInboxStatus(st entitystore.StoreInterface, ctx context.Context, entityID string) (string, error) {
-	value, _, err := st.AttributeGetString(ctx, entityID, inboxAttrStatus)
+func entityInboxStatus(st entitystore.StoreInterface, ctx context.Context, entityID, statusAttr string) (string, error) {
+	value, _, err := st.AttributeGetString(ctx, entityID, statusAttr)
 	return value, err
 }
 
@@ -346,13 +353,59 @@ func (s *EntityInboxStore) prepareInboxItem(item *RunInboxItem) error {
 	return nil
 }
 
+// prepareQueueItem returns the durable row identity for this store view. In
+// traveller execution the journal-instance ID is the queue identity; legacy
+// mode keeps the separate inbox entity ID.
+func (s *EntityInboxStore) prepareQueueItem(item *RunInboxItem) error {
+	if err := s.prepareInboxItem(item); err != nil {
+		return err
+	}
+	if !s.travellerExecution.Load() {
+		return nil
+	}
+	if item.Payload == nil {
+		return fmt.Errorf("traveller queue item requires a payload envelope")
+	}
+	if item.Payload.GetID() == "" {
+		item.Payload.SetID(entitystore.NewEntity().ID())
+		item.payloadRawSet = false
+		if err := s.prepareInboxItem(item); err != nil {
+			return err
+		}
+	}
+	instanceID := TravelInstanceID(item.Payload)
+	if instanceID == "" {
+		instanceID = entitystore.NewEntity().ID()
+		SetTravelInstanceID(item.Payload, instanceID)
+		item.payloadRawSet = false
+		if err := s.prepareInboxItem(item); err != nil {
+			return err
+		}
+	}
+	item.ID = instanceID
+	return nil
+}
+
 // saveInboxItemOn creates the inbox entity inside the given store
 // handle — the pool for autocommit saves, the bound tx store inside a
 // write-set — so a slice's downstream writes join the write-set's
 // atomicity.
 func (s *EntityInboxStore) saveInboxItemOn(st entitystore.StoreInterface, ctx context.Context, item *RunInboxItem, autocommit bool) error {
-	if err := s.prepareInboxItem(item); err != nil {
+	if err := s.prepareQueueItem(item); err != nil {
 		return err
+	}
+	if s.travellerExecution.Load() {
+		saveTraveller := func(txStore entitystore.StoreInterface) error {
+			jw := s.journalWriterFor(txStore)
+			if jw == nil {
+				return fmt.Errorf("traveller journal writer unavailable")
+			}
+			return jw.journalArrive(ctx, item, item.EnqueuedAt)
+		}
+		if autocommit {
+			return st.Transaction(ctx, saveTraveller)
+		}
+		return saveTraveller(st)
 	}
 	raw := item.payloadRaw
 	createInboxRow := func(txStore entitystore.StoreInterface) error {
@@ -422,9 +475,10 @@ func inboxEntityAttributes(st entitystore.StoreInterface, ctx context.Context, e
 	return out, nil
 }
 
-// loadInbox lists claimable inbox entities for the workflow, sorted by
-// seq_ms then entity id — the FIFO drain order. runnerID additionally
-// admits rows already claimed by that runner (crash-leftover requeue).
+// loadInbox lists claimable queue entities for the workflow, sorted by
+// sequence then entity id — the FIFO drain order. Traveller execution keeps
+// this deliberately mixed: legacy inbox entities drain while new saves arrive
+// as journal-instance queue rows.
 func (s *EntityInboxStore) loadInbox(workflowID, runnerID string) ([]RunInboxItem, error) {
 	ctx := context.Background()
 	now := s.now()
@@ -451,43 +505,79 @@ func (s *EntityInboxStore) loadInbox(workflowID, runnerID string) ([]RunInboxIte
 			continue
 		}
 		seqMs, _ := strconv.ParseInt(attrs[inboxAttrSeqMs], 10, 64)
-		stagedRows = append(stagedRows, inboxStagedEntity{entity: e, attrs: attrs, seqMs: seqMs})
+		stagedRows = append(stagedRows, inboxStagedEntity{entity: e, attrs: attrs, seqMs: seqMs, kind: noderunInboxEntityType})
+	}
+	if s.travellerExecution.Load() {
+		travellers, err := s.store.EntityListByAttribute(ctx, journalInstanceEntityType, "workflow_id", workflowID)
+		if err != nil {
+			return nil, fmt.Errorf("failed to load traveller inbox: %w", err)
+		}
+		for _, e := range travellers {
+			attrs, err := inboxEntityAttributes(s.store, ctx, e.ID())
+			if err != nil {
+				return nil, fmt.Errorf("failed to read traveller entity attributes: %w", err)
+			}
+			state := attrs["state"]
+			if state != instanceStateQueued && state != instanceStateClaimed {
+				continue
+			}
+			if !inboxClaimable(attrs[travellerAttrQueueStatus], runnerID, now) {
+				continue
+			}
+			seqMs, _ := strconv.ParseInt(attrs[travellerAttrQueueSequence], 10, 64)
+			stagedRows = append(stagedRows, inboxStagedEntity{entity: e, attrs: attrs, seqMs: seqMs, kind: journalInstanceEntityType})
+		}
 	}
 	sortInboxStaged(stagedRows)
 	items := make([]RunInboxItem, 0, len(stagedRows))
 	for _, row := range stagedRows {
-		payload, err := unmarshalRunInboxPayload(row.attrs[inboxAttrPayload])
+		payloadAttr := inboxAttrPayload
+		nodeAttr := inboxAttrNodeID
+		if row.kind == journalInstanceEntityType {
+			payloadAttr = travellerAttrQueuePayload
+			nodeAttr = "location_node_id"
+		}
+		payload, err := unmarshalRunInboxPayload(row.attrs[payloadAttr])
 		if err != nil {
+			if row.kind == journalInstanceEntityType {
+				log.Printf("warning: dropping corrupt traveller queue entity id=%s for workflow %s: %v", row.entity.ID(), workflowID, err)
+				_ = s.store.AttributesSet(ctx, row.entity.ID(), map[string]string{travellerAttrQueueStatus: "", travellerAttrQueuePayload: ""})
+				continue
+			}
 			// A corrupt entity must not wedge the queue — drop it, but
 			// surface the loss instead of deleting silently.
 			log.Printf("warning: dropping corrupt durable inbox entity id=%s for workflow %s: %v", row.entity.ID(), workflowID, err)
 			_, _ = s.store.EntityDelete(ctx, row.entity.ID())
 			continue
 		}
+		enqueuedAt := time.Time{}
+		if row.kind == journalInstanceEntityType {
+			enqueuedAt, _ = parsePortableSQLTime(row.attrs[travellerAttrQueueEnqueuedAt])
+		}
+		if enqueuedAt.IsZero() {
+			if parsed, ok := parsePortableSQLTime(row.entity.GetCreatedAt()); ok {
+				enqueuedAt = parsed
+			}
+		}
 		items = append(items, RunInboxItem{
 			ID:         row.entity.ID(),
 			WorkflowID: workflowID,
-			NodeID:     row.attrs[inboxAttrNodeID],
+			NodeID:     row.attrs[nodeAttr],
 			Sequence:   row.seqMs,
 			Payload:    payload,
-			EnqueuedAt: func() time.Time {
-				parsed, ok := parsePortableSQLTime(row.entity.GetCreatedAt())
-				if !ok {
-					return time.Time{}
-				}
-				return parsed
-			}(),
+			EnqueuedAt: enqueuedAt,
 		})
 	}
 	return items, nil
 }
 
-// inboxStagedEntity is one claimable inbox entity with its attributes
+// inboxStagedEntity is one claimable queue entity with its attributes
 // fetched and its ordering value parsed, awaiting the sort.
 type inboxStagedEntity struct {
 	entity entitystore.EntityInterface
 	attrs  map[string]string
 	seqMs  int64
+	kind   string
 }
 
 func sortInboxStaged(rows []inboxStagedEntity) {
@@ -515,36 +605,45 @@ func (s *EntityInboxStore) LoadInboxFor(workflowID, runnerID string) ([]RunInbox
 	return s.loadInbox(workflowID, runnerID)
 }
 
-// inboxEntityWorkflowOK verifies an entity is an inbox row of the given
-// workflow before a claim/ack touches it — the entity id alone is
-// globally unique but the workflow check keeps stray ids out.
-func inboxEntityWorkflowOK(st entitystore.StoreInterface, ctx context.Context, workflowID, entityID string) (bool, error) {
+// queueEntityKind verifies that entityID is a queue row of the given
+// workflow and returns its storage kind. Traveller mode accepts both the
+// legacy inbox type and journal-instance queue rows for drain-plus-flip.
+func (s *EntityInboxStore) queueEntityKind(st entitystore.StoreInterface, ctx context.Context, workflowID, entityID string) (string, bool, error) {
 	entity, err := st.EntityFindByID(ctx, entityID)
 	if err != nil || entity == nil {
-		return false, err
+		return "", false, err
 	}
-	if entity.GetType() != noderunInboxEntityType {
-		return false, nil
+	kind := entity.GetType()
+	if kind != noderunInboxEntityType && (kind != journalInstanceEntityType || !s.travellerExecution.Load()) {
+		return "", false, nil
 	}
 	wf, _, err := st.AttributeGetString(ctx, entityID, inboxAttrWorkflowID)
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
-	return wf == workflowID, nil
+	return kind, wf == workflowID, nil
+}
+
+func queueStatusAttr(kind string) string {
+	if kind == journalInstanceEntityType {
+		return travellerAttrQueueStatus
+	}
+	return inboxAttrStatus
 }
 
 // claimInboxItemOn performs the atomic claim inside the given store
 // handle (pool or write-set tx): read the exact status value, decide
 // claimability in Go, then compare-and-swap to the new claim string.
 func (s *EntityInboxStore) claimInboxItemOn(st entitystore.StoreInterface, ctx context.Context, now time.Time, workflowID, id, runnerID string, ttl time.Duration) (bool, error) {
-	ok, err := inboxEntityWorkflowOK(st, ctx, workflowID, id)
+	kind, ok, err := s.queueEntityKind(st, ctx, workflowID, id)
 	if err != nil {
 		return false, fmt.Errorf("failed to read inbox entity: %w", err)
 	}
 	if !ok {
 		return false, nil
 	}
-	status, err := entityInboxStatus(st, ctx, id)
+	statusAttr := queueStatusAttr(kind)
+	status, err := entityInboxStatus(st, ctx, id, statusAttr)
 	if err != nil {
 		return false, fmt.Errorf("failed to read inbox claim state: %w", err)
 	}
@@ -558,14 +657,32 @@ func (s *EntityInboxStore) claimInboxItemOn(st entitystore.StoreInterface, ctx c
 	if !inboxClaimable(status, runnerID, now) {
 		return false, nil
 	}
+	// On the traveller path the claim also records which node it was taken
+	// at: one journal-instance entity is both the queue row and the location
+	// record, so a later upsert can relocate it under the preserved claim.
+	// The ack compares location against this stamp — relocated means the
+	// slice continued the traveller and the row reopens; unchanged means
+	// the row was consumed in place and transitions terminally.
+	claimedNode := ""
+	if kind == journalInstanceEntityType {
+		claimedNode, _, err = st.AttributeGetString(ctx, id, "location_node_id")
+		if err != nil {
+			return false, fmt.Errorf("failed to read traveller location for claim: %w", err)
+		}
+	}
 	newClaim := inboxClaim{
 		runner:    runnerID,
 		claimedAt: now.Format(time.RFC3339Nano),
 		expires:   desiredExpires.Format(time.RFC3339Nano),
 	}.value()
-	swapped, err := st.AttributeCompareAndSwap(ctx, id, inboxAttrStatus, status, newClaim)
+	swapped, err := st.AttributeCompareAndSwap(ctx, id, statusAttr, status, newClaim)
 	if err != nil {
 		return false, fmt.Errorf("failed to claim inbox message: %w", err)
+	}
+	if swapped && claimedNode != "" {
+		if err := st.AttributeSetString(ctx, id, travellerAttrClaimNode, claimedNode); err != nil {
+			return false, fmt.Errorf("failed to stamp traveller claim node: %w", err)
+		}
 	}
 	return swapped, nil
 }
@@ -585,11 +702,12 @@ func (s *EntityInboxStore) ReleaseInboxClaim(workflowID, id, runnerID string) er
 	ctx := context.Background()
 	locked := s.lockSQLiteWrite()
 	defer s.unlockSQLiteWrite(locked)
-	ok, err := inboxEntityWorkflowOK(s.store, ctx, workflowID, id)
+	kind, ok, err := s.queueEntityKind(s.store, ctx, workflowID, id)
 	if err != nil || !ok {
 		return err
 	}
-	status, err := entityInboxStatus(s.store, ctx, id)
+	statusAttr := queueStatusAttr(kind)
+	status, err := entityInboxStatus(s.store, ctx, id, statusAttr)
 	if err != nil {
 		return fmt.Errorf("failed to read inbox claim state for release: %w", err)
 	}
@@ -597,30 +715,91 @@ func (s *EntityInboxStore) ReleaseInboxClaim(workflowID, id, runnerID string) er
 	if !isClaim || claim.runner != runnerID {
 		return nil
 	}
-	_, err = s.store.AttributeCompareAndSwap(ctx, id, inboxAttrStatus, status, inboxStatusPending)
+	_, err = s.store.AttributeCompareAndSwap(ctx, id, statusAttr, status, inboxStatusPending)
 	if err != nil {
 		return fmt.Errorf("failed to release inbox message claim: %w", err)
 	}
 	return nil
 }
 
-// DeleteInboxItem removes one persisted entity (the delivery ack).
+// deleteQueueItemOn removes or transitions one queue row inside the supplied
+// store handle. Journal-instance travellers keep their history entity: a
+// claimed row either reopens at a newly written next location or clears its
+// delivery fields after a terminal/parked transition.
+func (s *EntityInboxStore) deleteQueueItemOn(st entitystore.StoreInterface, ctx context.Context, workflowID, nodeID, id string) error {
+	kind, ok, err := s.queueEntityKind(st, ctx, workflowID, id)
+	if err != nil || !ok {
+		return err
+	}
+	if kind == noderunInboxEntityType {
+		_, err := st.EntityDelete(ctx, id)
+		return err
+	}
+	attrs, err := inboxEntityAttributes(st, ctx, id)
+	if err != nil {
+		return fmt.Errorf("failed to read traveller queue state: %w", err)
+	}
+	if nodeID != "" && attrs["location_node_id"] != nodeID {
+		return nil
+	}
+	state := attrs["state"]
+	if state == instanceStateCompleted || state == instanceStateFailed || state == instanceStateParked {
+		return nil
+	}
+	status := attrs[travellerAttrQueueStatus]
+	nowText := formatPortableSQLTime(s.now())
+	if _, claimed := parseInboxClaim(status); claimed {
+		// A preserved claim that survived a relocation is the transform
+		// continuation: the slice already wrote the next location, so the
+		// ack only turns the packed claim back into a pending row there.
+		relocated := attrs[travellerAttrClaimNode] != "" && attrs["location_node_id"] != attrs[travellerAttrClaimNode]
+		if relocated && state == instanceStateQueued && attrs[travellerAttrQueuePayload] != "" {
+			return st.AttributesSet(ctx, id, map[string]string{
+				travellerAttrQueueStatus: inboxStatusPending,
+				travellerAttrClaimNode:   "",
+				"updated_at":             nowText,
+			})
+		}
+	}
+	return st.AttributesSet(ctx, id, map[string]string{
+		"state":                      instanceStateCompleted,
+		travellerAttrQueueStatus:     "",
+		travellerAttrQueuePayload:    "",
+		travellerAttrQueueSequence:   "",
+		travellerAttrQueueEnqueuedAt: "",
+		travellerAttrClaimNode:       "",
+		"claim_owner":                "",
+		"claim_expires_at":           "",
+		"updated_at":                 nowText,
+	})
+}
+
+// DeleteInboxItem removes one persisted entity (the delivery ack). Legacy
+// inbox entities are deleted; traveller entities transition instead so the
+// journal remains the read model.
 func (s *EntityInboxStore) DeleteInboxItem(workflowID, id string) error {
 	ctx := context.Background()
 	locked := s.lockSQLiteWrite()
 	defer s.unlockSQLiteWrite(locked)
-	ok, err := inboxEntityWorkflowOK(s.store, ctx, workflowID, id)
-	if err != nil {
-		return fmt.Errorf("failed to delete inbox message: %w", err)
-	}
-	if !ok {
-		return nil
-	}
 	if err := s.store.Transaction(ctx, func(txStore entitystore.StoreInterface) error {
-		_, err := txStore.EntityDelete(ctx, id)
-		return err
+		return s.deleteQueueItemOn(txStore, ctx, workflowID, "", id)
 	}); err != nil {
 		return fmt.Errorf("failed to delete inbox message: %w", err)
+	}
+	return nil
+}
+
+// DeleteInboxItemAtNode is the node-scoped ack used by queue/checkpoint
+// drains. It only removes a pending traveller still located at that node;
+// after release the same traveller may already have moved downstream.
+func (s *EntityInboxStore) DeleteInboxItemAtNode(workflowID, nodeID, id string) error {
+	ctx := context.Background()
+	locked := s.lockSQLiteWrite()
+	defer s.unlockSQLiteWrite(locked)
+	if err := s.store.Transaction(ctx, func(txStore entitystore.StoreInterface) error {
+		return s.deleteQueueItemOn(txStore, ctx, workflowID, nodeID, id)
+	}); err != nil {
+		return fmt.Errorf("failed to delete inbox message at node %s: %w", nodeID, err)
 	}
 	return nil
 }

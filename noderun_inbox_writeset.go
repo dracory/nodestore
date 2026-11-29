@@ -62,7 +62,7 @@ func (w *entityInboxWriteSet) SaveInboxItem(item *RunInboxItem) error {
 	if err := w.ensureOpen(); err != nil {
 		return err
 	}
-	if err := w.store.prepareInboxItem(item); err != nil {
+	if err := w.store.prepareQueueItem(item); err != nil {
 		return err
 	}
 	w.ops = append(w.ops, func(ctx context.Context, st entitystore.StoreInterface) error {
@@ -100,7 +100,15 @@ func (w *entityInboxWriteSet) ConfirmInboxClaim(workflowID, id, runnerID string,
 		return false, fmt.Errorf("workflowID, runnerID and id are required")
 	}
 	w.ops = append(w.ops, func(ctx context.Context, st entitystore.StoreInterface) error {
-		status, err := entityInboxStatus(st, ctx, id)
+		kind, ok, err := w.store.queueEntityKind(st, ctx, workflowID, id)
+		if err != nil {
+			return fmt.Errorf("failed to read inbox entity for confirm: %w", err)
+		}
+		if !ok {
+			return errLostInboxClaim
+		}
+		statusAttr := queueStatusAttr(kind)
+		status, err := entityInboxStatus(st, ctx, id, statusAttr)
 		if err != nil {
 			return fmt.Errorf("failed to read inbox claim state for confirm: %w", err)
 		}
@@ -118,7 +126,7 @@ func (w *entityInboxWriteSet) ConfirmInboxClaim(workflowID, id, runnerID string,
 		if claim.value() == renewed {
 			return nil
 		}
-		swapped, err := st.AttributeCompareAndSwap(ctx, id, inboxAttrStatus, status, renewed)
+		swapped, err := st.AttributeCompareAndSwap(ctx, id, statusAttr, status, renewed)
 		if err != nil {
 			return fmt.Errorf("failed to confirm inbox message claim: %w", err)
 		}
@@ -136,15 +144,10 @@ func (w *entityInboxWriteSet) DeleteInboxItem(workflowID, id string) error {
 		return err
 	}
 	w.ops = append(w.ops, func(ctx context.Context, st entitystore.StoreInterface) error {
-		ok, err := inboxEntityWorkflowOK(st, ctx, workflowID, id)
-		if err != nil {
+		if err := w.store.deleteQueueItemOn(st, ctx, workflowID, "", id); err != nil {
 			return fmt.Errorf("failed to delete inbox message in write-set: %w", err)
 		}
-		if !ok {
-			return nil
-		}
-		_, err = st.EntityDelete(ctx, id)
-		return err
+		return nil
 	})
 	return nil
 }

@@ -49,6 +49,21 @@ const (
 	eventFailed    = "failed"
 )
 
+// Authoritative traveller-queue attributes live on the same journal-instance
+// entity that represents the traveller's current location. queue_payload is
+// intentionally separate from the inspectable payload attribute so the
+// configured payload-capture tier cannot remove the delivery envelope.
+const (
+	travellerAttrQueueStatus     = "queue_status"
+	travellerAttrQueuePayload    = "queue_payload"
+	travellerAttrQueueSequence   = "queue_seq_ms"
+	travellerAttrQueueEnqueuedAt = "queue_enqueued_at"
+	// travellerAttrClaimNode stamps the node a traveller row was claimed
+	// at, so the ack can tell "consumed in place" from "relocated under a
+	// preserved claim" (transform continuation).
+	travellerAttrClaimNode = "queue_claim_node"
+)
+
 // Lineage edge types — exported because the engine's identity-rule
 // table emits the same values.
 const (
@@ -201,20 +216,27 @@ type JournalSlice struct {
 	WorkflowID   string
 	NodeID       string
 	RunnerID     string
-	InstanceID   string // consumed input instance (envelope ID)
+	InstanceID   string // consumed input instance (logical traveller ID)
 	InputClaimed bool
 	Emitted      []JournalEmitted
 	Parked       []string
 	InputParked  bool
-	Err          string
+	// InputHeld marks queue/checkpoint staging: the consumed traveller stays
+	// queued at the same node for that node's dedicated drainer instead of
+	// being completed by the generic traversal.
+	InputHeld bool
+	Err       string
 }
 
 // entityJournalWriter issues journal entity writes through one store
 // handle — the pool for autocommit writes or the bound tx store inside
-// a write-set, so journal rows share the slice's atomicity.
+// a write-set, so journal rows share the slice's atomicity. In traveller
+// execution mode the same entities also carry the authoritative queue
+// fields, so instance transitions must run even when event capture is off.
 type entityJournalWriter struct {
-	st   entitystore.StoreInterface
-	opts JournalOptions
+	st        entitystore.StoreInterface
+	opts      JournalOptions
+	traveller bool
 }
 
 // ParentMsgID extracts the producing instance's envelope ID from a
@@ -300,6 +322,16 @@ func (w entityJournalWriter) upsertInstance(ctx context.Context, inst map[string
 		return err
 	}
 	if entity != nil && entity.GetType() == journalInstanceEntityType {
+		if w.traveller {
+			// A one-to-one hop relocates the same traveller while its claim is
+			// still owned by the active slice. Preserve the packed claim until
+			// the write-set ack converts it back to pending at the new location.
+			if queueStatus, _, err := w.st.AttributeGetString(ctx, instanceID, travellerAttrQueueStatus); err != nil {
+				return err
+			} else if _, claimed := parseInboxClaim(queueStatus); claimed {
+				inst[travellerAttrQueueStatus] = queueStatus
+			}
+		}
 		mutable := map[string]string{
 			"location_node_id": inst["location_node_id"],
 			"state":            inst["state"],
@@ -308,6 +340,11 @@ func (w entityJournalWriter) upsertInstance(ctx context.Context, inst map[string
 			"claim_owner":      inst["claim_owner"],
 			"claim_expires_at": inst["claim_expires_at"],
 			"updated_at":       inst["updated_at"],
+		}
+		for _, key := range []string{travellerAttrQueueStatus, travellerAttrQueuePayload, travellerAttrQueueSequence, travellerAttrQueueEnqueuedAt} {
+			if _, ok := inst[key]; ok {
+				mutable[key] = inst[key]
+			}
 		}
 		if w.opts.PayloadTier == JournalPayloadHash {
 			mutable["payload"] = ""
@@ -352,10 +389,25 @@ func (w entityJournalWriter) setInstanceState(ctx context.Context, id, state, cl
 	})
 }
 
+// clearTravellerQueue removes the authoritative delivery fields after a
+// traveller is consumed terminally or parked for a later join. The journal
+// entity itself remains as the current-state/history record.
+func (w entityJournalWriter) clearTravellerQueue(ctx context.Context, id string) error {
+	if !w.traveller || id == "" {
+		return nil
+	}
+	return w.st.AttributesSet(ctx, id, map[string]string{
+		travellerAttrQueueStatus:     "",
+		travellerAttrQueuePayload:    "",
+		travellerAttrQueueSequence:   "",
+		travellerAttrQueueEnqueuedAt: "",
+	})
+}
+
 // recordEvent appends one immutable travel event entity when the tier
 // allows it.
 func (w entityJournalWriter) recordEvent(ctx context.Context, ev map[string]string) error {
-	if !w.opts.eventEnabled(ev["event_type"]) {
+	if !w.opts.Enabled || !w.opts.eventEnabled(ev["event_type"]) {
 		return nil
 	}
 	_, err := w.st.EntityCreateWithTypeAndAttributes(ctx, journalEventEntityType, ev)
@@ -390,9 +442,40 @@ func (s *EntityInboxStore) currentJournalOptions() JournalOptions {
 	return s.journal.Normalized()
 }
 
-// journalEnabled reports whether the store should write journal rows.
+// journalEnabled reports whether the store should write journal history.
+// Authoritative traveller mode still writes the instance/queue fields when
+// this is false; the flag governs event capture independently.
 func (s *EntityInboxStore) journalEnabled() bool {
 	return s != nil && s.currentJournalOptions().Enabled
+}
+
+// TravellerExecution reports whether this store view uses journal-instance
+// entities as the authoritative queue rows while retaining legacy inbox drain.
+func (s *EntityInboxStore) TravellerExecution() bool {
+	return s != nil && s.travellerExecution.Load()
+}
+
+// SetTravellerExecution flips the Phase-2 cutover switch on this store.
+// New saves become traveller current-location entities immediately;
+// loads, claims and acks stay mixed so legacy inbox entities written
+// before the flip keep draining under the same claim contract.
+func (s *EntityInboxStore) SetTravellerExecution(enabled bool) {
+	if s == nil {
+		return
+	}
+	s.travellerExecution.Store(enabled)
+}
+
+// WithTravellerExecution returns a store view whose new saves are traveller
+// current-location entities. Loads, claims and acks remain mixed so legacy
+// inbox entities drain through the same claim contract during cutover.
+func (s *EntityInboxStore) WithTravellerExecution() *EntityInboxStore {
+	if s == nil {
+		return nil
+	}
+	view := s.WithJournalOptions(s.currentJournalOptions())
+	view.travellerExecution.Store(true)
+	return view
 }
 
 // SetJournalOptions installs the journal configuration on this store
@@ -419,23 +502,26 @@ func (s *EntityInboxStore) WithJournalOptions(opts JournalOptions) *EntityInboxS
 	if s == nil {
 		return nil
 	}
-	return &EntityInboxStore{
+	view := &EntityInboxStore{
 		store:   s.store,
 		sqlDB:   s.sqlDB,
 		driver:  s.driver,
 		shared:  s.shared,
 		journal: opts.Normalized(),
 	}
+	view.travellerExecution.Store(s.travellerExecution.Load())
+	return view
 }
 
-// journalWriterFor returns a writer bound to the supplied store handle,
-// or nil when journaling is disabled.
+// journalWriterFor returns a writer bound to the supplied store handle.
+// Traveller execution needs instance transitions even when history capture is
+// disabled; recordEvent independently honors the journal Enabled flag.
 func (s *EntityInboxStore) journalWriterFor(st entitystore.StoreInterface) *entityJournalWriter {
 	opts := s.currentJournalOptions()
-	if !opts.Enabled {
+	if !opts.Enabled && !s.travellerExecution.Load() {
 		return nil
 	}
-	return &entityJournalWriter{st: st, opts: opts}
+	return &entityJournalWriter{st: st, opts: opts, traveller: s.travellerExecution.Load()}
 }
 
 // journalArrive records the hop-arrival side of one persisted inbox
@@ -481,7 +567,7 @@ func (w entityJournalWriter) journalArrive(ctx context.Context, item *RunInboxIt
 		return err
 	}
 	nowText := formatPortableSQLTime(at)
-	if err := w.upsertInstance(ctx, map[string]string{
+	inst := map[string]string{
 		"workflow_id":        item.WorkflowID,
 		"root_id":            rootID,
 		"parent_instance_id": parentID,
@@ -494,7 +580,14 @@ func (w entityJournalWriter) journalArrive(ctx context.Context, item *RunInboxIt
 		"claim_expires_at":   "",
 		"created_at":         nowText,
 		"updated_at":         nowText,
-	}, instanceID, captured); err != nil {
+	}
+	if w.traveller {
+		inst[travellerAttrQueueStatus] = inboxStatusPending
+		inst[travellerAttrQueuePayload] = item.payloadRaw
+		inst[travellerAttrQueueSequence] = strconv.FormatInt(item.Sequence, 10)
+		inst[travellerAttrQueueEnqueuedAt] = nowText
+	}
+	if err := w.upsertInstance(ctx, inst, instanceID, captured); err != nil {
 		return fmt.Errorf("journal instance upsert: %w", err)
 	}
 	if parentID == "" {
@@ -525,23 +618,27 @@ func (s *EntityInboxStore) JournalArrived(item *RunInboxItem) error {
 	if w == nil {
 		return nil
 	}
+	if w.traveller {
+		if err := s.prepareInboxItem(item); err != nil {
+			return err
+		}
+	}
 	return w.journalArrive(context.Background(), item, time.Now().UTC())
 }
 
 // JournalReleased appends a released event outside any transaction —
 // the release compensation runs after the slice transaction rolled back.
 func (s *EntityInboxStore) JournalReleased(workflowID, instanceID, nodeID, runnerID, reason string) error {
-	if !s.journalEnabled() || instanceID == "" {
-		return nil
-	}
-	opts := s.currentJournalOptions()
-	if !opts.eventEnabled(eventReleased) {
+	if instanceID == "" || (!s.journalEnabled() && !s.travellerExecution.Load()) {
 		return nil
 	}
 	ctx := context.Background()
 	locked := s.lockSQLiteWrite()
 	defer s.unlockSQLiteWrite(locked)
 	w := s.journalWriterFor(s.store)
+	if w == nil {
+		return nil
+	}
 	root, err := w.instanceRoot(ctx, instanceID)
 	if err != nil {
 		return err
@@ -649,6 +746,14 @@ func (w entityJournalWriter) RecordJournalSlice(ctx context.Context, slice *Jour
 		}
 	}
 
+	continuing := false
+	for _, em := range slice.Emitted {
+		if input != "" && em.InstanceID == input {
+			continuing = true
+			break
+		}
+	}
+
 	// A join consumes all parked inputs in the same committed slice. Record
 	// their terminal event once, not once per emitted child.
 	for _, parkedID := range slice.Parked {
@@ -672,6 +777,9 @@ func (w entityJournalWriter) RecordJournalSlice(ctx context.Context, slice *Jour
 		if err := w.setInstanceState(ctx, parkedID, instanceStateCompleted, "", "", nowText); err != nil {
 			return fmt.Errorf("journal parked instance consume: %w", err)
 		}
+		if err := w.clearTravellerQueue(ctx, parkedID); err != nil {
+			return fmt.Errorf("journal parked queue clear: %w", err)
+		}
 	}
 
 	if input != "" {
@@ -682,6 +790,8 @@ func (w entityJournalWriter) RecordJournalSlice(ctx context.Context, slice *Jour
 			eventType = eventFailed
 			state = instanceStateFailed
 			reason = slice.Err
+		} else if slice.InputHeld {
+			state = instanceStateQueued
 		} else if slice.InputParked {
 			state = instanceStateParked
 		}
@@ -692,8 +802,19 @@ func (w entityJournalWriter) RecordJournalSlice(ctx context.Context, slice *Jour
 		}); err != nil {
 			return fmt.Errorf("journal outcome event: %w", err)
 		}
+		if w.traveller && continuing && slice.Err == "" {
+			// The same logical traveller already has a pending downstream
+			// location written in this slice. Keep it queued; the ack op turns
+			// the preserved claim back into pending.
+			state = instanceStateQueued
+		}
 		if err := w.setInstanceState(ctx, input, state, "", "", nowText); err != nil {
 			return fmt.Errorf("journal instance outcome state: %w", err)
+		}
+		if w.traveller && !continuing && !slice.InputHeld {
+			if err := w.clearTravellerQueue(ctx, input); err != nil {
+				return fmt.Errorf("journal input queue clear: %w", err)
+			}
 		}
 	}
 	return nil
@@ -702,7 +823,7 @@ func (w entityJournalWriter) RecordJournalSlice(ctx context.Context, slice *Jour
 // journalSliceRecorder adapts the noderun write-set's journal hook: the
 // caller passes the slice and it is recorded inside the write-set tx.
 func (s *EntityInboxStore) journalSliceRecorder(slice *JournalSlice) func(ctx context.Context, st entitystore.StoreInterface) error {
-	if !s.journalEnabled() || slice == nil {
+	if slice == nil || (!s.journalEnabled() && !s.travellerExecution.Load()) {
 		return nil
 	}
 	return func(ctx context.Context, st entitystore.StoreInterface) error {
