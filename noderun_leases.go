@@ -347,6 +347,8 @@ func NewEntityLeaseStoreFromDB(sqlDB *sql.DB) (*EntityLeaseStore, error) {
 	}
 	st, err := entitystore.NewStore(entitystore.NewStoreOptions{
 		DB:                 sqlDB,
+		EntityTableName:    "node_entity",
+		AttributeTableName: "node_attribute",
 		AutomigrateEnabled: true,
 	})
 	if err != nil {

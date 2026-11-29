@@ -130,11 +130,11 @@ func (s *EntityCoordinationStore) signalAttrs(ctx context.Context, st entitystor
 		return "", nil, false, err
 	}
 	if entity == nil || entity.GetType() != coordinationSignalEntityType {
-		return "", nil, false, nil
+		return entityID, nil, false, nil
 	}
 	list, err := st.EntityAttributeList(ctx, entityID)
 	if err != nil {
-		return "", nil, false, err
+		return entityID, nil, false, err
 	}
 	attrs = map[string]string{}
 	for _, a := range list {
