@@ -571,3 +571,43 @@ func (s *EntityInboxStore) DeleteWorkflowInbox(workflowID string) error {
 	}
 	return s.deleteWorkflowJournal(ctx, workflowID)
 }
+
+// RunStores bundles the three noderun durable stores sharing one
+// entitystore instance — the wiring nodeadmin and runners should use:
+// one entity DB, one entitystore store, three consumers' views.
+type RunStores struct {
+	Inbox        *EntityInboxStore
+	Leases       *EntityLeaseStore
+	Coordination *EntityCoordinationStore
+}
+
+// NewRunStoresFromDB builds the entitystore store plus all three
+// noderun durable stores on one *sql.DB.
+func NewRunStoresFromDB(sqlDB *sql.DB) (*RunStores, error) {
+	if sqlDB == nil {
+		return nil, fmt.Errorf("run stores: sqlDB is nil")
+	}
+	st, err := entitystore.NewStore(entitystore.NewStoreOptions{
+		DB:                 sqlDB,
+		AutomigrateEnabled: true,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("run stores: %w", err)
+	}
+	return NewRunStores(st, sqlDB)
+}
+
+// NewRunStores builds the three durable stores on an existing
+// entitystore StoreInterface.
+func NewRunStores(st entitystore.StoreInterface, sqlDB *sql.DB) (*RunStores, error) {
+	ndb, err := neat.NewFromSQLDB(sqlDB)
+	if err != nil {
+		return nil, fmt.Errorf("run stores: %w", err)
+	}
+	driver := ndb.Query().Driver().String()
+	return &RunStores{
+		Inbox:        NewEntityInboxStore(st, sqlDB, driver),
+		Leases:       NewEntityLeaseStore(st, sqlDB),
+		Coordination: NewEntityCoordinationStore(st),
+	}, nil
+}

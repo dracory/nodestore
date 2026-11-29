@@ -94,6 +94,11 @@ type JournalOptions struct {
 const DefaultJournalRetention = 30 * 24 * time.Hour
 
 func (o JournalOptions) normalized() JournalOptions {
+	return o.Normalized()
+}
+
+// Normalized returns the options with defaults applied.
+func (o JournalOptions) Normalized() JournalOptions {
 	if o.EventTier == "" {
 		o.EventTier = JournalEventMinimal
 	}
