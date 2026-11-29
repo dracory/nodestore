@@ -10,6 +10,8 @@ github.com/dracory/entitystore v1.26.1 h1:oQSgRe4M/B893O+KLNrgCt+vYxQ4NZuKokZqxP
 github.com/dracory/entitystore v1.26.1/go.mod h1:GwNZejeaOsB9XdzvN95gA0G5YjaaeLuphYUNIr+RGJ8=
 github.com/dracory/neat v0.63.1 h1:GajkMb08Qmntaex6EL2SYvrKBf7Ff7mOPC5PDPtDW9Y=
 github.com/dracory/neat v0.63.1/go.mod h1:UXvxqury++bQeOxCYrhn3aecITIrz5G+Q6H6s890mTk=
+github.com/dracory/neat v0.63.2 h1:DoGe6SLWfDtL6ohIBRpkLHrRPOtAZLEBegi3a9RYRgE=
+github.com/dracory/neat v0.63.2/go.mod h1:UXvxqury++bQeOxCYrhn3aecITIrz5G+Q6H6s890mTk=
 github.com/dromara/carbon/v2 v2.7.2 h1:Rih5G1b7QK8SKw1VrvISpqAglKtOCAWpXU8qBaaYQ+c=
 github.com/dromara/carbon/v2 v2.7.2/go.mod h1:GHBwozp4XxEhCri2PaInUwMi7C2QwqulfFjxC0qx6TA=
 github.com/dustin/go-humanize v1.1.0 h1:dbKTrvD0klcbBV/h4AWJdMuZogJACoMlvWIWZ5b2xWg=

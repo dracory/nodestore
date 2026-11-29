@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	github.com/dracory/entitystore v1.26.1
-	github.com/dracory/neat v0.63.1
+	github.com/dracory/neat v0.63.2
 	github.com/dromara/carbon/v2 v2.7.2
 	modernc.org/sqlite v1.63.0
 )

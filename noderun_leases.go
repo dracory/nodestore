@@ -2,11 +2,13 @@ package nodestore
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
+	"uuid"
 
 	"github.com/dracory/entitystore"
 )
@@ -16,10 +18,11 @@ import (
 // workflow's durable inbox and executes its graph when several runners
 // share one database.
 //
-//   - noderun_workflow_lease entities use the WORKFLOW id as their
-//     entity id — the PK-insert race is the first ownership race,
-//     exactly like the old natural-PK insert. The claim lives in one
-//     attribute ("runner_id|expires_at") so a single
+//   - noderun_workflow_lease entities use a deterministic UUIDv7
+//     entity ID derived from the workflow id — the PK-insert race is the
+//     first ownership race, exactly like the old natural-PK insert, while
+//     leaving the workflow entity free to use its own ID. The claim lives
+//     in one attribute ("runner_id|expires_at") so a single
 //     AttributeCompareAndSwap transfers ownership + expiry atomically.
 //   - noderun_runner entities use the runner id as their entity id;
 //     heartbeat fields are attributes.
@@ -36,6 +39,7 @@ const (
 const (
 	leaseAttrClaim      = "claim" // "runner_id|expires_at"
 	leaseAttrGeneration = "generation"
+	leaseAttrWorkflowID = "workflow_id"
 )
 
 const (
@@ -44,6 +48,39 @@ const (
 	runnerAttrLastSeen     = "last_seen"
 	runnerAttrRunningCount = "running_count"
 )
+
+// leaseEntityID maps a workflow ID to a deterministic UUIDv7 lease entity
+// ID. For UUID workflow IDs it keeps the workflow timestamp bits and derives
+// the remaining bits from a namespaced digest, preserving uniqueness while
+// staying stable for the PK-insert claim race.
+func leaseEntityID(workflowID string) string {
+	sum := sha256.Sum256([]byte("noderun-workflow-lease\x00" + workflowID))
+	var raw uuid.UUID
+	copy(raw[:], sum[:16])
+	if workflowUUID, err := uuid.Parse(workflowID); err == nil {
+		copy(raw[:6], workflowUUID[:6])
+	}
+	raw[6] = (raw[6] & 0x0f) | 0x70
+	raw[8] = (raw[8] & 0x3f) | 0x80
+	return raw.String()
+}
+
+// leaseWorkflowID resolves the domain workflow ID for a stored lease.
+// Current leases carry it as an attribute; interim prefixed and legacy raw
+// IDs are decoded as fallbacks.
+func (s *EntityLeaseStore) leaseWorkflowID(ctx context.Context, entityID string) (string, error) {
+	workflowID, exists, err := s.store.AttributeGetString(ctx, entityID, leaseAttrWorkflowID)
+	if err != nil {
+		return "", err
+	}
+	if exists && workflowID != "" {
+		return workflowID, nil
+	}
+	if strings.HasPrefix(entityID, "workflow:") {
+		return strings.TrimPrefix(entityID, "workflow:"), nil
+	}
+	return entityID, nil
+}
 
 // WorkflowLease is one persisted workflow lease.
 type WorkflowLease struct {
@@ -103,17 +140,51 @@ func NewEntityLeaseStore(store entitystore.StoreInterface, sqlDB *sql.DB) *Entit
 	return &EntityLeaseStore{store: store, sqlDB: sqlDB}
 }
 
+// leaseStorageID resolves the entity ID carrying a workflow's lease.
+// New leases use the deterministic UUIDv7 ID; interim prefixed and
+// legacy raw-ID lease entities are still recognized.
+func (s *EntityLeaseStore) leaseStorageID(ctx context.Context, workflowID string) (string, error) {
+	entityID := leaseEntityID(workflowID)
+	entity, err := s.store.EntityFindByID(ctx, entityID)
+	if err != nil {
+		return "", err
+	}
+	if entity != nil {
+		if entity.GetType() != leaseEntityType {
+			return "", fmt.Errorf("lease entity ID %s is already used by %s", entityID, entity.GetType())
+		}
+		return entityID, nil
+	}
+	for _, candidate := range []string{workflowID, "workflow:" + workflowID} {
+		if len(candidate) > entitystore.ID_COLUMN_LENGTH {
+			continue
+		}
+		entity, err = s.store.EntityFindByID(ctx, candidate)
+		if err != nil {
+			return "", err
+		}
+		if entity != nil && entity.GetType() == leaseEntityType {
+			return candidate, nil
+		}
+	}
+	return entityID, nil
+}
+
 // leaseClaimState reads the claim attribute of a workflow's lease
 // entity; missing entity or attribute returns found=false.
 func (s *EntityLeaseStore) leaseClaimState(ctx context.Context, workflowID string) (runnerID, expiresAt, generation string, found bool, err error) {
-	entity, err := s.store.EntityFindByID(ctx, workflowID)
+	entityID, err := s.leaseStorageID(ctx, workflowID)
+	if err != nil {
+		return "", "", "", false, err
+	}
+	entity, err := s.store.EntityFindByID(ctx, entityID)
 	if err != nil {
 		return "", "", "", false, err
 	}
 	if entity == nil || entity.GetType() != leaseEntityType {
 		return "", "", "", false, nil
 	}
-	claim, exists, err := s.store.AttributeGetString(ctx, workflowID, leaseAttrClaim)
+	claim, exists, err := s.store.AttributeGetString(ctx, entityID, leaseAttrClaim)
 	if err != nil {
 		return "", "", "", false, err
 	}
@@ -126,7 +197,7 @@ func (s *EntityLeaseStore) leaseClaimState(ctx context.Context, workflowID strin
 	if !ok {
 		return "", "", "", false, nil
 	}
-	gen, _, _ := s.store.AttributeGetString(ctx, workflowID, leaseAttrGeneration)
+	gen, _, _ := s.store.AttributeGetString(ctx, entityID, leaseAttrGeneration)
 	return r, exp, gen, true, nil
 }
 
@@ -154,7 +225,11 @@ func (s *EntityLeaseStore) ClaimLease(workflowID, runnerID string, ttl time.Dura
 			if currentRunner != runnerID && !portableSQLTimeExpired(currentExpiry, now) {
 				return false, currentRunner, nil
 			}
-			swapped, err := s.store.AttributeCompareAndSwap(ctx, workflowID, leaseAttrClaim,
+			storageID, err := s.leaseStorageID(ctx, workflowID)
+			if err != nil {
+				return false, "", fmt.Errorf("failed to read lease entity: %w", err)
+			}
+			swapped, err := s.store.AttributeCompareAndSwap(ctx, storageID, leaseAttrClaim,
 				leaseClaimValue(currentRunner, currentExpiry), leaseClaimValue(runnerID, expiry))
 			if err != nil {
 				return false, "", fmt.Errorf("failed to claim lease: %w", err)
@@ -169,7 +244,7 @@ func (s *EntityLeaseStore) ClaimLease(workflowID, runnerID string, ttl time.Dura
 
 		// No lease entity: the PK insert is the first ownership race.
 		entity := entitystore.NewEntity()
-		entity.SetID(workflowID)
+		entity.SetID(leaseEntityID(workflowID))
 		entity.SetType(leaseEntityType)
 		insertErr = s.store.EntityCreate(ctx, entity)
 		if insertErr == nil {
@@ -177,9 +252,10 @@ func (s *EntityLeaseStore) ClaimLease(workflowID, runnerID string, ttl time.Dura
 			if genValue == "" {
 				genValue = "1"
 			}
-			if err := s.store.AttributesSet(ctx, workflowID, map[string]string{
+			if err := s.store.AttributesSet(ctx, leaseEntityID(workflowID), map[string]string{
 				leaseAttrClaim:      leaseClaimValue(runnerID, expiry),
 				leaseAttrGeneration: genValue,
+				leaseAttrWorkflowID: workflowID,
 			}); err != nil {
 				return false, "", fmt.Errorf("failed to write lease claim: %w", err)
 			}
@@ -222,7 +298,11 @@ func (s *EntityLeaseStore) RenewLease(workflowID, runnerID string, ttl time.Dura
 	if currentExpiry == newExpiry {
 		return true, nil
 	}
-	swapped, err := s.store.AttributeCompareAndSwap(ctx, workflowID, leaseAttrClaim,
+	storageID, err := s.leaseStorageID(ctx, workflowID)
+	if err != nil {
+		return false, fmt.Errorf("failed to read lease entity: %w", err)
+	}
+	swapped, err := s.store.AttributeCompareAndSwap(ctx, storageID, leaseAttrClaim,
 		leaseClaimValue(currentRunner, currentExpiry), leaseClaimValue(runnerID, newExpiry))
 	if err != nil {
 		return false, fmt.Errorf("failed to renew lease: %w", err)
@@ -240,7 +320,11 @@ func (s *EntityLeaseStore) ReleaseLease(workflowID, runnerID string) error {
 	if !found || currentRunner != runnerID {
 		return nil
 	}
-	if _, err := s.store.EntityDelete(ctx, workflowID); err != nil {
+	storageID, err := s.leaseStorageID(ctx, workflowID)
+	if err != nil {
+		return fmt.Errorf("failed to read lease entity: %w", err)
+	}
+	if _, err := s.store.EntityDelete(ctx, storageID); err != nil {
 		return fmt.Errorf("failed to release lease: %w", err)
 	}
 	return nil
@@ -256,7 +340,11 @@ func (s *EntityLeaseStore) ListLeases() ([]WorkflowLease, error) {
 	}
 	leases := make([]WorkflowLease, 0, len(entities))
 	for _, e := range entities {
-		runnerID, expiresAt, gen, found, err := s.leaseClaimState(ctx, e.ID())
+		workflowID, err := s.leaseWorkflowID(ctx, e.ID())
+		if err != nil {
+			return nil, fmt.Errorf("failed to resolve lease workflow %s: %w", e.ID(), err)
+		}
+		runnerID, expiresAt, gen, found, err := s.leaseClaimState(ctx, workflowID)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read lease %s: %w", e.ID(), err)
 		}
@@ -265,7 +353,7 @@ func (s *EntityLeaseStore) ListLeases() ([]WorkflowLease, error) {
 		}
 		generation, _ := strconv.ParseInt(gen, 10, 64)
 		leases = append(leases, WorkflowLease{
-			WorkflowID: e.ID(),
+			WorkflowID: workflowID,
 			RunnerID:   runnerID,
 			ExpiresAt:  parseLeaseTime(expiresAt),
 			Generation: generation,
