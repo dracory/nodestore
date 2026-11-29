@@ -307,29 +307,64 @@ func (w entityJournalWriter) addEdge(ctx context.Context, parentID, childID, edg
 	return err
 }
 
-// journalEnabled reports whether the store should write journal rows.
-func (s *EntityInboxStore) journalEnabled() bool {
-	return s != nil && s.journal.Enabled
+// currentJournalOptions returns this store view's normalized journal
+// configuration. The mutex keeps the legacy mutable configuration API
+// race-free; views created by WithJournalOptions normally never mutate.
+func (s *EntityInboxStore) currentJournalOptions() JournalOptions {
+	if s == nil {
+		return JournalOptions{}.Normalized()
+	}
+	s.journalMu.RLock()
+	defer s.journalMu.RUnlock()
+	return s.journal.Normalized()
 }
 
-// SetJournalOptions installs the journal configuration resolved by the
-// engine for this store.
+// journalEnabled reports whether the store should write journal rows.
+func (s *EntityInboxStore) journalEnabled() bool {
+	return s != nil && s.currentJournalOptions().Enabled
+}
+
+// SetJournalOptions installs the journal configuration on this store
+// view. Engines use WithJournalOptions for concurrent traversals; this
+// setter remains for the store-level configuration API and is safe for
+// concurrent use.
 func (s *EntityInboxStore) SetJournalOptions(opts JournalOptions) {
-	s.journal = opts.normalized()
+	s.journalMu.Lock()
+	defer s.journalMu.Unlock()
+	s.journal = opts.Normalized()
 }
 
 // JournalOptions returns the store's current normalized journal config.
 func (s *EntityInboxStore) JournalOptions() JournalOptions {
-	return s.journal.normalized()
+	return s.currentJournalOptions()
+}
+
+// WithJournalOptions returns a lightweight inbox-store view carrying an
+// immutable copy of opts. The view shares the underlying entitystore,
+// SQL handle, SQLite write serialization, and FIFO enqueue pacing with
+// the base store, but its journal configuration cannot be overwritten by
+// another concurrent traversal or workflow.
+func (s *EntityInboxStore) WithJournalOptions(opts JournalOptions) *EntityInboxStore {
+	if s == nil {
+		return nil
+	}
+	return &EntityInboxStore{
+		store:   s.store,
+		sqlDB:   s.sqlDB,
+		driver:  s.driver,
+		shared:  s.shared,
+		journal: opts.Normalized(),
+	}
 }
 
 // journalWriterFor returns a writer bound to the supplied store handle,
 // or nil when journaling is disabled.
 func (s *EntityInboxStore) journalWriterFor(st entitystore.StoreInterface) *entityJournalWriter {
-	if !s.journalEnabled() {
+	opts := s.currentJournalOptions()
+	if !opts.Enabled {
 		return nil
 	}
-	return &entityJournalWriter{st: st, opts: s.journal.normalized()}
+	return &entityJournalWriter{st: st, opts: opts}
 }
 
 // journalArrive records the hop-arrival side of one persisted inbox
@@ -420,7 +455,7 @@ func (s *EntityInboxStore) JournalReleased(workflowID, instanceID, nodeID, runne
 	if !s.journalEnabled() || instanceID == "" {
 		return nil
 	}
-	opts := s.journal.normalized()
+	opts := s.currentJournalOptions()
 	if !opts.eventEnabled(eventReleased) {
 		return nil
 	}
@@ -556,7 +591,7 @@ func (s *EntityInboxStore) journalSliceRecorder(slice *JournalSlice) func(ctx co
 // events past the window, edges whose endpoints have aged out, and
 // terminal-state instances past the window.
 func (s *EntityInboxStore) SweepJournal(ctx context.Context) error {
-	opts := s.journal.normalized()
+	opts := s.currentJournalOptions()
 	cutoff := formatPortableSQLTime(time.Now().UTC().Add(-opts.Retention))
 	locked := s.lockSQLiteWrite()
 	defer s.unlockSQLiteWrite(locked)

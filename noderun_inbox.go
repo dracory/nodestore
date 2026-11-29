@@ -199,6 +199,15 @@ func inboxClaimHeldBy(status, runnerID string, desired time.Time) bool {
 	return !expires.Before(desired)
 }
 
+// entityInboxSharedState is the store-wide coordination state shared by
+// the base inbox store and its per-traversal journal views: SQLite write
+// serialization and the ms enqueue pacing that preserves FIFO ordering.
+type entityInboxSharedState struct {
+	writeSetMu    sync.Mutex
+	enqueueMu     sync.Mutex
+	lastEnqueueMs int64
+}
+
 // EntityInboxStore is the entitystore-backed durable inbox store.
 // Construct it on the entitystore instance the workflow graph already
 // uses so workflows and their queued messages share one database.
@@ -208,17 +217,16 @@ func inboxClaimHeldBy(status, runnerID string, desired time.Time) bool {
 // multi-runner drain does not convoy on database locks. Client-server
 // dialects do not use it.
 type EntityInboxStore struct {
-	store      entitystore.StoreInterface
-	sqlDB      *sql.DB
-	driver     string
-	writeSetMu sync.Mutex
-	// enqueueMu + lastEnqueueMs implement the GOD-ruled ms pacing that
-	// gives seq_ms its strict FIFO guarantee within this store instance.
-	enqueueMu     sync.Mutex
-	lastEnqueueMs int64
-	// journal holds the resolved traveller-journal options. Enabled=false
-	// means no journal entities are written.
-	journal JournalOptions
+	store  entitystore.StoreInterface
+	sqlDB  *sql.DB
+	driver string
+	shared *entityInboxSharedState
+	// journal holds this store view's traveller-journal options.
+	// Enabled=false means no journal entities are written. journalMu
+	// protects the legacy mutable SetJournalOptions API; per-traversal
+	// views created by WithJournalOptions are effectively immutable.
+	journalMu sync.RWMutex
+	journal   JournalOptions
 }
 
 // NewEntityInboxStore wraps an entitystore store as the durable inbox
@@ -230,6 +238,7 @@ func NewEntityInboxStore(store entitystore.StoreInterface, sqlDB *sql.DB, driver
 		store:  store,
 		sqlDB:  sqlDB,
 		driver: driver,
+		shared: &entityInboxSharedState{},
 	}
 }
 
@@ -258,7 +267,7 @@ func NewEntityInboxStoreFromDB(sqlDB *sql.DB) (*EntityInboxStore, error) {
 
 func (s *EntityInboxStore) lockSQLiteWrite() bool {
 	if s.driver == "sqlite" || s.driver == "turso" {
-		s.writeSetMu.Lock()
+		s.shared.writeSetMu.Lock()
 		return true
 	}
 	return false
@@ -266,7 +275,7 @@ func (s *EntityInboxStore) lockSQLiteWrite() bool {
 
 func (s *EntityInboxStore) unlockSQLiteWrite(locked bool) {
 	if locked {
-		s.writeSetMu.Unlock()
+		s.shared.writeSetMu.Unlock()
 	}
 }
 
@@ -284,13 +293,13 @@ func (s *EntityInboxStore) now() time.Time {
 // pacedEnqueueMs returns the next enqueue timestamp in unix ms, at least
 // 1ms after the previous enqueue from this store instance.
 func (s *EntityInboxStore) pacedEnqueueMs() int64 {
-	s.enqueueMu.Lock()
-	defer s.enqueueMu.Unlock()
+	s.shared.enqueueMu.Lock()
+	defer s.shared.enqueueMu.Unlock()
 	ms := time.Now().UnixMilli()
-	if ms <= s.lastEnqueueMs {
-		ms = s.lastEnqueueMs + 1
+	if ms <= s.shared.lastEnqueueMs {
+		ms = s.shared.lastEnqueueMs + 1
 	}
-	s.lastEnqueueMs = ms
+	s.shared.lastEnqueueMs = ms
 	return ms
 }
 
