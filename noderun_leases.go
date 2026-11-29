@@ -337,3 +337,20 @@ func (s *EntityLeaseStore) ListRunners() ([]Runner, error) {
 	}
 	return runners, nil
 }
+
+// NewEntityLeaseStoreFromDB builds both the entitystore store and the
+// lease store on one *sql.DB — the ergonomic constructor for callers
+// that do not already hold a StoreInterface.
+func NewEntityLeaseStoreFromDB(sqlDB *sql.DB) (*EntityLeaseStore, error) {
+	if sqlDB == nil {
+		return nil, fmt.Errorf("entity lease store: sqlDB is nil")
+	}
+	st, err := entitystore.NewStore(entitystore.NewStoreOptions{
+		DB:                 sqlDB,
+		AutomigrateEnabled: true,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("entity lease store: %w", err)
+	}
+	return NewEntityLeaseStore(st, sqlDB), nil
+}
