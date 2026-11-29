@@ -228,17 +228,17 @@ func ParentMsgID(p MessageInterface) string {
 	return s
 }
 
-// payloadCapture returns the hash, serialized size and — depending on
-// the payload tier — the serialized payload text.
-func (w entityJournalWriter) payloadCapture(msg MessageInterface, parentHash string) (hash string, size int64, text string, err error) {
+// payloadCapture returns the hash, serialized size, tier-selected payload
+// text, and whether the tier captured text for this arrival.
+func (w entityJournalWriter) payloadCapture(msg MessageInterface, parentHash string) (hash string, size int64, text string, captured bool, err error) {
 	if msg == nil {
-		return "", 0, "", nil
+		return "", 0, "", false, nil
 	}
 	var raw string
 	if msg.GetPayload() != nil {
 		encoded, merr := MarshalPayloadJSON(msg.GetPayload())
 		if merr != nil {
-			return "", 0, "", merr
+			return "", 0, "", false, merr
 		}
 		raw = string(encoded)
 	}
@@ -248,12 +248,14 @@ func (w entityJournalWriter) payloadCapture(msg MessageInterface, parentHash str
 	switch w.opts.PayloadTier {
 	case JournalPayloadFull:
 		text = raw
+		captured = true
 	case JournalPayloadOnChange:
 		if parentHash == "" || parentHash != hash {
 			text = raw
+			captured = true
 		}
 	}
-	return hash, size, text, nil
+	return hash, size, text, captured, nil
 }
 
 // instanceHash reads the stored payload hash of an instance entity.
@@ -289,9 +291,10 @@ func (w entityJournalWriter) instanceRoot(ctx context.Context, id string) (strin
 }
 
 // upsertInstance refreshes the mutable attributes of an existing
-// instance entity or creates it when absent. The entity id is the
-// envelope ID, so one instance keeps one identity across hops.
-func (w entityJournalWriter) upsertInstance(ctx context.Context, inst map[string]string, instanceID string) error {
+// instance entity or creates it when absent. The entity ID is the logical
+// traveller-instance ID, which may remain stable across unique delivery
+// envelope clones.
+func (w entityJournalWriter) upsertInstance(ctx context.Context, inst map[string]string, instanceID string, payloadCaptured bool) error {
 	entity, err := w.st.EntityFindByID(ctx, instanceID)
 	if err != nil {
 		return err
@@ -305,6 +308,11 @@ func (w entityJournalWriter) upsertInstance(ctx context.Context, inst map[string
 			"claim_owner":      inst["claim_owner"],
 			"claim_expires_at": inst["claim_expires_at"],
 			"updated_at":       inst["updated_at"],
+		}
+		if w.opts.PayloadTier == JournalPayloadHash {
+			mutable["payload"] = ""
+		} else if payloadCaptured {
+			mutable["payload"] = inst["payload"]
 		}
 		return w.st.AttributesSet(ctx, instanceID, mutable)
 	}
@@ -468,7 +476,7 @@ func (w entityJournalWriter) journalArrive(ctx context.Context, item *RunInboxIt
 	if err != nil {
 		return err
 	}
-	hash, size, text, err := w.payloadCapture(item.Payload, parentHash)
+	hash, size, text, captured, err := w.payloadCapture(item.Payload, parentHash)
 	if err != nil {
 		return err
 	}
@@ -486,7 +494,7 @@ func (w entityJournalWriter) journalArrive(ctx context.Context, item *RunInboxIt
 		"claim_expires_at":   "",
 		"created_at":         nowText,
 		"updated_at":         nowText,
-	}, instanceID); err != nil {
+	}, instanceID, captured); err != nil {
 		return fmt.Errorf("journal instance upsert: %w", err)
 	}
 	if parentID == "" {

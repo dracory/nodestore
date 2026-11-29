@@ -178,6 +178,45 @@ func journalAttrs(t *testing.T, st entitystore.StoreInterface, id string) map[st
 	return out
 }
 
+func TestJournalInstancePayloadTracksCaptureTier(t *testing.T) {
+	store, st := initEntityInboxTestStore(t)
+	ctx := context.Background()
+	const instanceID = "payload-current"
+	arrive := func(tier, payload, parentID string) {
+		t.Helper()
+		store.SetJournalOptions(JournalOptions{Enabled: true, EventTier: JournalEventLifecycle, PayloadTier: tier})
+		w := store.journalWriterFor(st)
+		if err := w.journalArrive(ctx, journalTestItem("wf-payload", "target", instanceID, parentID, payload), time.Now().UTC()); err != nil {
+			t.Fatalf("arrive payload %q tier %s: %v", payload, tier, err)
+		}
+	}
+	payload := func() string {
+		t.Helper()
+		return journalAttrs(t, st, instanceID)["payload"]
+	}
+
+	arrive(JournalPayloadOnChange, "first", "")
+	if got := payload(); got != `"first"` {
+		t.Fatalf("first on-change payload = %q", got)
+	}
+	arrive(JournalPayloadOnChange, "second", instanceID)
+	if got := payload(); got != `"second"` {
+		t.Fatalf("changed on-change payload = %q", got)
+	}
+	arrive(JournalPayloadOnChange, "second", instanceID)
+	if got := payload(); got != `"second"` {
+		t.Fatalf("unchanged on-change payload erased current payload: %q", got)
+	}
+	arrive(JournalPayloadFull, "third", instanceID)
+	if got := payload(); got != `"third"` {
+		t.Fatalf("full payload = %q", got)
+	}
+	arrive(JournalPayloadHash, "hidden", instanceID)
+	if got := payload(); got != "" {
+		t.Fatalf("hash payload resurrected text: %q", got)
+	}
+}
+
 func TestJournalSliceIdentityRulesAndRoots(t *testing.T) {
 	store, st := initEntityInboxTestStore(t)
 	store.SetJournalOptions(JournalOptions{Enabled: true, EventTier: JournalEventLifecycle})
