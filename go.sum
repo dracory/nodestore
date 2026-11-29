@@ -6,8 +6,6 @@ github.com/coder/websocket v1.8.15 h1:6B2JPeOGlpff2Uz6vOEH1Vzpi0iUz20A+lPVhPHtNU
 github.com/coder/websocket v1.8.15/go.mod h1:NX3SzP+inril6yawo5CQXx8+fk145lPDC6pumgx0mVg=
 github.com/dracory/dataobject v1.7.0 h1:vbk1SO4sZTmOQruO8XoFSQ1jFC6AbMJ4FmF76ILMzmw=
 github.com/dracory/dataobject v1.7.0/go.mod h1:/Dbjmrg9VOoWDZumWfM5Gp/8E2fFAa3gnR2wCwixJk4=
-github.com/dracory/entitystore v1.24.0 h1:9xMoBRwuPH8prrCTfoucMXB6dYxuO7AOn22rjh9PNaE=
-github.com/dracory/entitystore v1.24.0/go.mod h1:/gd1Ar4ofrqROk21vMvEuM0I3uJsoLi54PSKICyhXxc=
 github.com/dracory/entitystore v1.26.0 h1:r+Y3WnsvQddft1pv+DRIPlNMlyN7StHQu8MTqyeBZZU=
 github.com/dracory/entitystore v1.26.0/go.mod h1:/gd1Ar4ofrqROk21vMvEuM0I3uJsoLi54PSKICyhXxc=
 github.com/dracory/neat v0.62.2 h1:uZJF7TzlcnLWM+hiMZKsgL+67XiJrOwiiFvo6JzdCbE=

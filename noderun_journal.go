@@ -1,0 +1,608 @@
+package nodestore
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"log"
+	"strconv"
+	"time"
+
+	"github.com/dracory/entitystore"
+)
+
+// Entitystore port of the Phase-1 traveller journal (task
+// 2026_11_29_store_ownership_move). The three journal tables become
+// entity types; every former column is an attribute. Instance entities
+// reuse the envelope ID as their entity ID — a travelling instance
+// keeps one identity across every hop, exactly as the table design did.
+//
+//   - noderun_journal_instance — current state per travelling instance
+//   - noderun_journal_event    — append-only hop/lifecycle history
+//   - noderun_journal_edge     — many-to-many ancestry (fan-out copies,
+//     transforms, join inputs, synthesized roots)
+
+const (
+	journalInstanceEntityType = "noderun_journal_instance"
+	journalEventEntityType    = "noderun_journal_event"
+	journalEdgeEntityType     = "noderun_journal_edge"
+)
+
+// Instance states recorded on journal instance entities.
+const (
+	instanceStateQueued    = "queued"
+	instanceStateClaimed   = "claimed"
+	instanceStateParked    = "parked"
+	instanceStateCompleted = "completed"
+	instanceStateFailed    = "failed"
+)
+
+// Travel event types.
+const (
+	eventCreated   = "created"
+	eventArrived   = "arrived"
+	eventClaimed   = "claimed"
+	eventDeparted  = "departed"
+	eventReleased  = "released"
+	eventCompleted = "completed"
+	eventFailed    = "failed"
+)
+
+// Lineage edge types.
+const (
+	edgeCopy        = "copy"
+	edgeTransform   = "transform"
+	edgeJoinInput   = "join-input"
+	edgeSynthesized = "synthesized"
+)
+
+// Journal event granularity tiers (GOD ruling: hop + claim/release
+// lifecycle, configurable). "minimal" is the default.
+const (
+	JournalEventMinimal   = "minimal"
+	JournalEventLifecycle = "lifecycle"
+	JournalEventVerbose   = "verbose"
+)
+
+// Journal payload capture tiers (GOD ruling: payload-on-change,
+// configurable). "on-change" is the default.
+const (
+	JournalPayloadHash     = "hash"
+	JournalPayloadOnChange = "on-change"
+	JournalPayloadFull     = "full"
+)
+
+// JournalOptions controls the observability journal. Enabled is the
+// explicit enable/disable flag. Retention bounds history: SweepJournal
+// deletes entities older than the window; DefaultJournalRetention
+// applies whenever Retention <= 0.
+type JournalOptions struct {
+	Enabled     bool
+	EventTier   string
+	PayloadTier string
+	Retention   time.Duration
+}
+
+// DefaultJournalRetention is the documented default retention window.
+const DefaultJournalRetention = 30 * 24 * time.Hour
+
+func (o JournalOptions) normalized() JournalOptions {
+	if o.EventTier == "" {
+		o.EventTier = JournalEventMinimal
+	}
+	if o.PayloadTier == "" {
+		o.PayloadTier = JournalPayloadOnChange
+	}
+	if o.Retention <= 0 {
+		o.Retention = DefaultJournalRetention
+	}
+	return o
+}
+
+// eventEnabled reports whether eventType is written at the tier.
+func (o JournalOptions) eventEnabled(eventType string) bool {
+	switch o.EventTier {
+	case JournalEventVerbose:
+		return true
+	case JournalEventLifecycle:
+		switch eventType {
+		case eventClaimed, eventReleased:
+			return true
+		case eventCreated:
+			return false
+		}
+		return true
+	default: // minimal
+		switch eventType {
+		case eventArrived, eventDeparted, eventCompleted, eventFailed:
+			return true
+		}
+		return false
+	}
+}
+
+// JournalEmitted is one downstream child offered during a slice.
+type JournalEmitted struct {
+	ToNodeID   string
+	Port       string
+	InstanceID string // clone envelope ID
+	ParentID   string // metadata.parentMsgId
+	Payload    MessageInterface
+}
+
+// JournalSlice carries the dispatch facts of one processed slice: the
+// consumed input, every emitted downstream child, the slice outcome and
+// any parked (join) inputs the emitted children inherit from.
+type JournalSlice struct {
+	WorkflowID   string
+	NodeID       string
+	RunnerID     string
+	InstanceID   string // consumed input instance (envelope ID)
+	InputClaimed bool
+	Emitted      []JournalEmitted
+	Parked       []string
+	InputParked  bool
+	Err          string
+}
+
+// entityJournalWriter issues journal entity writes through one store
+// handle — the pool for autocommit writes or the bound tx store inside
+// a write-set, so journal rows share the slice's atomicity.
+type entityJournalWriter struct {
+	st   entitystore.StoreInterface
+	opts JournalOptions
+}
+
+// parentMsgID extracts the producing instance's envelope ID from a
+// payload's lineage metadata.
+func parentMsgID(p MessageInterface) string {
+	if p == nil || p.GetMetadata() == nil {
+		return ""
+	}
+	s, _ := p.GetMetadata()["parentMsgId"].(string)
+	return s
+}
+
+// payloadCapture returns the hash, serialized size and — depending on
+// the payload tier — the serialized payload text.
+func (w entityJournalWriter) payloadCapture(msg MessageInterface, parentHash string) (hash string, size int64, text string, err error) {
+	if msg == nil {
+		return "", 0, "", nil
+	}
+	var raw string
+	if msg.GetPayload() != nil {
+		encoded, merr := MarshalPayloadJSON(msg.GetPayload())
+		if merr != nil {
+			return "", 0, "", merr
+		}
+		raw = string(encoded)
+	}
+	sum := sha256.Sum256([]byte(raw))
+	hash = hex.EncodeToString(sum[:])
+	size = int64(len(raw))
+	switch w.opts.PayloadTier {
+	case JournalPayloadFull:
+		text = raw
+	case JournalPayloadOnChange:
+		if parentHash == "" || parentHash != hash {
+			text = raw
+		}
+	}
+	return hash, size, text, nil
+}
+
+// instanceHash reads the stored payload hash of an instance entity.
+func (w entityJournalWriter) instanceHash(ctx context.Context, id string) (string, error) {
+	if id == "" {
+		return "", nil
+	}
+	entity, err := w.st.EntityFindByID(ctx, id)
+	if err != nil || entity == nil || entity.GetType() != journalInstanceEntityType {
+		return "", err
+	}
+	v, _, err := w.st.AttributeGetString(ctx, id, "payload_hash")
+	return v, err
+}
+
+// instanceRoot reads an instance's root id so children inherit it.
+func (w entityJournalWriter) instanceRoot(ctx context.Context, id string) (string, error) {
+	if id == "" {
+		return "", nil
+	}
+	entity, err := w.st.EntityFindByID(ctx, id)
+	if err != nil || entity == nil || entity.GetType() != journalInstanceEntityType {
+		return "", err
+	}
+	root, _, err := w.st.AttributeGetString(ctx, id, "root_id")
+	if err != nil {
+		return "", err
+	}
+	if root == "" {
+		return id, nil
+	}
+	return root, nil
+}
+
+// upsertInstance refreshes the mutable attributes of an existing
+// instance entity or creates it when absent. The entity id is the
+// envelope ID, so one instance keeps one identity across hops.
+func (w entityJournalWriter) upsertInstance(ctx context.Context, inst map[string]string, instanceID string) error {
+	entity, err := w.st.EntityFindByID(ctx, instanceID)
+	if err != nil {
+		return err
+	}
+	if entity != nil && entity.GetType() == journalInstanceEntityType {
+		mutable := map[string]string{
+			"location_node_id": inst["location_node_id"],
+			"state":            inst["state"],
+			"payload_hash":     inst["payload_hash"],
+			"payload_size":     inst["payload_size"],
+			"claim_owner":      inst["claim_owner"],
+			"claim_expires_at": inst["claim_expires_at"],
+			"updated_at":       inst["updated_at"],
+		}
+		return w.st.AttributesSet(ctx, instanceID, mutable)
+	}
+	newEntity := entitystore.NewEntity()
+	newEntity.SetID(instanceID)
+	newEntity.SetType(journalInstanceEntityType)
+	if w.opts.PayloadTier == JournalPayloadHash {
+		inst["payload"] = ""
+	}
+	if err := w.st.EntityCreate(ctx, newEntity); err != nil {
+		return err
+	}
+	return w.st.AttributesSet(ctx, instanceID, inst)
+}
+
+// setInstanceState updates only the mutable state/claim attributes.
+func (w entityJournalWriter) setInstanceState(ctx context.Context, id, state, claimOwner, claimExpires, at string) error {
+	if id == "" {
+		return nil
+	}
+	return w.st.AttributesSet(ctx, id, map[string]string{
+		"state":            state,
+		"claim_owner":      claimOwner,
+		"claim_expires_at": claimExpires,
+		"updated_at":       at,
+	})
+}
+
+// recordEvent appends one immutable travel event entity when the tier
+// allows it.
+func (w entityJournalWriter) recordEvent(ctx context.Context, ev map[string]string) error {
+	if !w.opts.eventEnabled(ev["event_type"]) {
+		return nil
+	}
+	_, err := w.st.EntityCreateWithTypeAndAttributes(ctx, journalEventEntityType, ev)
+	return err
+}
+
+// addEdge appends one lineage edge entity.
+func (w entityJournalWriter) addEdge(ctx context.Context, parentID, childID, edgeType, workflowID, at string, ordinal int64) error {
+	if parentID == "" || childID == "" {
+		return nil
+	}
+	_, err := w.st.EntityCreateWithTypeAndAttributes(ctx, journalEdgeEntityType, map[string]string{
+		"parent_instance_id": parentID,
+		"child_instance_id":  childID,
+		"edge_type":          edgeType,
+		"ordinal":            strconv.FormatInt(ordinal, 10),
+		"workflow_id":        workflowID,
+		"created_at":         at,
+	})
+	return err
+}
+
+// journalEnabled reports whether the store should write journal rows.
+func (s *EntityInboxStore) journalEnabled() bool {
+	return s != nil && s.journal.Enabled
+}
+
+// SetJournalOptions installs the journal configuration resolved by the
+// engine for this store.
+func (s *EntityInboxStore) SetJournalOptions(opts JournalOptions) {
+	s.journal = opts.normalized()
+}
+
+// JournalOptions returns the store's current normalized journal config.
+func (s *EntityInboxStore) JournalOptions() JournalOptions {
+	return s.journal.normalized()
+}
+
+// journalWriterFor returns a writer bound to the supplied store handle,
+// or nil when journaling is disabled.
+func (s *EntityInboxStore) journalWriterFor(st entitystore.StoreInterface) *entityJournalWriter {
+	if !s.journalEnabled() {
+		return nil
+	}
+	return &entityJournalWriter{st: st, opts: s.journal.normalized()}
+}
+
+// journalArrive records the hop-arrival side of one persisted inbox
+// item: the instance entity (created or relocated, state queued) plus
+// the immutable arrived event.
+func (w entityJournalWriter) journalArrive(ctx context.Context, item *RunInboxItem, at time.Time) error {
+	if item == nil || item.Payload == nil {
+		return nil
+	}
+	instanceID := item.Payload.GetID()
+	if instanceID == "" {
+		return nil
+	}
+	// A recorded parent with no instance entity is a phantom reference —
+	// the instance is a root.
+	parentID := parentMsgID(item.Payload)
+	rootID := instanceID
+	if parentID != "" {
+		resolved, err := w.instanceRoot(ctx, parentID)
+		if err != nil {
+			return err
+		}
+		if resolved != "" {
+			rootID = resolved
+		} else {
+			parentID = ""
+		}
+	}
+	parentHash, err := w.instanceHash(ctx, parentID)
+	if err != nil {
+		return err
+	}
+	hash, size, text, err := w.payloadCapture(item.Payload, parentHash)
+	if err != nil {
+		return err
+	}
+	nowText := formatPortableSQLTime(at)
+	if err := w.upsertInstance(ctx, map[string]string{
+		"workflow_id":        item.WorkflowID,
+		"root_id":            rootID,
+		"parent_instance_id": parentID,
+		"location_node_id": item.NodeID,
+		"state":            instanceStateQueued,
+		"payload_hash":     hash,
+		"payload_size":     strconv.FormatInt(size, 10),
+		"payload":          text,
+		"claim_owner":      "",
+		"claim_expires_at": "",
+		"created_at":       nowText,
+		"updated_at":       nowText,
+	}, instanceID); err != nil {
+		return fmt.Errorf("journal instance upsert: %w", err)
+	}
+	if parentID == "" {
+		if err := w.recordEvent(ctx, map[string]string{
+			"instance_id": instanceID, "root_id": rootID, "workflow_id": item.WorkflowID,
+			"event_type": eventCreated, "to_node_id": item.NodeID,
+			"payload_hash": hash, "payload_size": strconv.FormatInt(size, 10), "payload": text,
+			"created_at": nowText,
+		}); err != nil {
+			return fmt.Errorf("journal created event: %w", err)
+		}
+	}
+	if err := w.recordEvent(ctx, map[string]string{
+		"instance_id": instanceID, "root_id": rootID, "workflow_id": item.WorkflowID,
+		"event_type": eventArrived, "to_node_id": item.NodeID,
+		"payload_hash": hash, "payload_size": strconv.FormatInt(size, 10), "payload": text,
+		"created_at": nowText,
+	}); err != nil {
+		return fmt.Errorf("journal arrived event: %w", err)
+	}
+	return nil
+}
+
+// JournalArrived is the autocommit arrival journal used when an item is
+// persisted outside a write-set (traversal seeds).
+func (s *EntityInboxStore) JournalArrived(item *RunInboxItem) error {
+	w := s.journalWriterFor(s.store)
+	if w == nil {
+		return nil
+	}
+	return w.journalArrive(context.Background(), item, time.Now().UTC())
+}
+
+// JournalReleased appends a released event outside any transaction —
+// the release compensation runs after the slice transaction rolled back.
+func (s *EntityInboxStore) JournalReleased(workflowID, instanceID, nodeID, runnerID, reason string) error {
+	if !s.journalEnabled() || instanceID == "" {
+		return nil
+	}
+	opts := s.journal.normalized()
+	if !opts.eventEnabled(eventReleased) {
+		return nil
+	}
+	ctx := context.Background()
+	locked := s.lockSQLiteWrite()
+	defer s.unlockSQLiteWrite(locked)
+	w := s.journalWriterFor(s.store)
+	root, err := w.instanceRoot(ctx, instanceID)
+	if err != nil {
+		return err
+	}
+	if root == "" {
+		root = instanceID
+	}
+	nowText := formatPortableSQLTime(time.Now().UTC())
+	if err := w.recordEvent(ctx, map[string]string{
+		"instance_id": instanceID, "root_id": root, "workflow_id": workflowID,
+		"event_type": eventReleased, "to_node_id": nodeID, "runner_id": runnerID,
+		"reason": reason, "created_at": nowText,
+	}); err != nil {
+		return err
+	}
+	return w.setInstanceState(ctx, instanceID, instanceStateQueued, "", "", nowText)
+}
+
+// RecordJournalSlice writes the engine-collected dispatch facts for one
+// slice through the bound store handle (the write-set transaction, so
+// the journal commits or rolls back atomically with the inbox writes).
+// It is exported so noderun's write-set adapter can submit a converted
+// JournalSlice inside the same transaction.
+func (w entityJournalWriter) RecordJournalSlice(ctx context.Context, slice *JournalSlice) error {
+	nowText := formatPortableSQLTime(time.Now().UTC())
+	input := slice.InstanceID
+
+	if slice.InputClaimed && input != "" {
+		if err := w.recordEvent(ctx, map[string]string{
+			"instance_id": input, "root_id": input, "workflow_id": slice.WorkflowID,
+			"event_type": eventClaimed, "to_node_id": slice.NodeID, "runner_id": slice.RunnerID,
+			"created_at": nowText,
+		}); err != nil {
+			return fmt.Errorf("journal claimed event: %w", err)
+		}
+		if err := w.setInstanceState(ctx, input, instanceStateClaimed, slice.RunnerID, "", nowText); err != nil {
+			return fmt.Errorf("journal instance claim state: %w", err)
+		}
+	}
+
+	emittedCount := len(slice.Emitted)
+	for i, em := range slice.Emitted {
+		childID := em.InstanceID
+		if childID == "" {
+			continue
+		}
+		parentID := em.ParentID
+		edgeType := ""
+		switch {
+		case input != "":
+			parentID = input
+			if emittedCount > 1 {
+				edgeType = edgeCopy
+			} else {
+				edgeType = edgeTransform
+			}
+		case parentID != "":
+			edgeType = edgeSynthesized
+		}
+		if err := w.addEdge(ctx, parentID, childID, edgeType, slice.WorkflowID, nowText, int64(i)); err != nil {
+			return fmt.Errorf("journal lineage edge: %w", err)
+		}
+		for ordinal, parkedID := range slice.Parked {
+			if parkedID == "" || parkedID == parentID {
+				continue
+			}
+			if err := w.addEdge(ctx, parkedID, childID, edgeJoinInput, slice.WorkflowID, nowText, int64(ordinal)); err != nil {
+				return fmt.Errorf("journal join-input edge: %w", err)
+			}
+			if err := w.setInstanceState(ctx, parkedID, instanceStateCompleted, "", "", nowText); err != nil {
+				return fmt.Errorf("journal parked instance consume: %w", err)
+			}
+		}
+		if parentID != "" {
+			if err := w.recordEvent(ctx, map[string]string{
+				"instance_id": parentID, "root_id": "", "workflow_id": slice.WorkflowID,
+				"event_type": eventDeparted, "from_node_id": slice.NodeID, "to_node_id": em.ToNodeID,
+				"port": em.Port, "runner_id": slice.RunnerID, "created_at": nowText,
+			}); err != nil {
+				return fmt.Errorf("journal departed event: %w", err)
+			}
+		}
+	}
+
+	if input != "" {
+		eventType := eventCompleted
+		state := instanceStateCompleted
+		reason := ""
+		if slice.Err != "" {
+			eventType = eventFailed
+			state = instanceStateFailed
+			reason = slice.Err
+		} else if slice.InputParked {
+			state = instanceStateParked
+		}
+		if err := w.recordEvent(ctx, map[string]string{
+			"instance_id": input, "root_id": input, "workflow_id": slice.WorkflowID,
+			"event_type": eventType, "to_node_id": slice.NodeID, "runner_id": slice.RunnerID,
+			"reason": reason, "created_at": nowText,
+		}); err != nil {
+			return fmt.Errorf("journal outcome event: %w", err)
+		}
+		if err := w.setInstanceState(ctx, input, state, "", "", nowText); err != nil {
+			return fmt.Errorf("journal instance outcome state: %w", err)
+		}
+	}
+	return nil
+}
+
+// journalSliceRecorder adapts the noderun write-set's journal hook: the
+// caller passes the slice and it is recorded inside the write-set tx.
+func (s *EntityInboxStore) journalSliceRecorder(slice *JournalSlice) func(ctx context.Context, st entitystore.StoreInterface) error {
+	if !s.journalEnabled() || slice == nil {
+		return nil
+	}
+	return func(ctx context.Context, st entitystore.StoreInterface) error {
+		w := s.journalWriterFor(st)
+		if w == nil {
+			return nil
+		}
+		return w.RecordJournalSlice(ctx, slice)
+	}
+}
+
+// SweepJournal deletes journal history older than the retention window:
+// events past the window, edges whose endpoints have aged out, and
+// terminal-state instances past the window.
+func (s *EntityInboxStore) SweepJournal(ctx context.Context) error {
+	opts := s.journal.normalized()
+	cutoff := formatPortableSQLTime(time.Now().UTC().Add(-opts.Retention))
+	locked := s.lockSQLiteWrite()
+	defer s.unlockSQLiteWrite(locked)
+	for _, entityType := range []string{journalEventEntityType, journalEdgeEntityType} {
+		entities, err := s.store.EntityList(ctx, entitystore.EntityQuery().
+			WithEntityType(entityType).
+			WithCreatedAtLte(cutoff))
+		if err != nil {
+			return fmt.Errorf("journal sweep list %s: %w", entityType, err)
+		}
+		for _, e := range entities {
+			if _, err := s.store.EntityDelete(ctx, e.ID()); err != nil {
+				return fmt.Errorf("journal sweep delete %s %s: %w", entityType, e.ID(), err)
+			}
+		}
+	}
+	instances, err := s.store.EntityList(ctx, entitystore.EntityQuery().
+		WithEntityType(journalInstanceEntityType).
+		WithUpdatedAtLte(cutoff))
+	if err != nil {
+		return fmt.Errorf("journal sweep list instances: %w", err)
+	}
+	for _, e := range instances {
+		state, _, err := s.store.AttributeGetString(ctx, e.ID(), "state")
+		if err != nil {
+			return fmt.Errorf("journal sweep instance state %s: %w", e.ID(), err)
+		}
+		if state != instanceStateCompleted && state != instanceStateFailed {
+			continue
+		}
+		if _, err := s.store.EntityDelete(ctx, e.ID()); err != nil {
+			return fmt.Errorf("journal sweep delete instance %s: %w", e.ID(), err)
+		}
+	}
+	return nil
+}
+
+// deleteWorkflowJournal cascades journal entities on workflow deletion —
+// the retention policy's second half (time sweep + cascade-on-delete).
+func (s *EntityInboxStore) deleteWorkflowJournal(ctx context.Context, workflowID string) error {
+	if s == nil || s.store == nil {
+		return nil
+	}
+	for _, entityType := range []string{journalEventEntityType, journalEdgeEntityType, journalInstanceEntityType} {
+		entities, err := s.store.EntityListByAttribute(ctx, entityType, "workflow_id", workflowID)
+		if err != nil {
+			return fmt.Errorf("journal cascade list %s: %w", entityType, err)
+		}
+		for _, e := range entities {
+			if _, err := s.store.EntityDelete(ctx, e.ID()); err != nil {
+				return fmt.Errorf("journal cascade delete %s %s: %w", entityType, e.ID(), err)
+			}
+		}
+	}
+	return nil
+}
+
+// logJournalError reports a non-fatal autocommit journal failure.
+func logJournalError(context, err string) {
+	log.Printf("warning: traveller journal %s failed: %s", context, err)
+}
