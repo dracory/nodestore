@@ -29,6 +29,19 @@ func initEntityInboxTestStore(t *testing.T) (*EntityInboxStore, entitystore.Stor
 	return NewEntityInboxStore(st, db, "sqlite"), st
 }
 
+func TestJournalOptionsNormalizedDefaultsMatchApprovedSemantics(t *testing.T) {
+	opts := JournalOptions{}.Normalized()
+	if opts.EventTier != JournalEventLifecycle {
+		t.Fatalf("default event tier = %q, want %q", opts.EventTier, JournalEventLifecycle)
+	}
+	if opts.PayloadTier != JournalPayloadOnChange {
+		t.Fatalf("default payload tier = %q, want %q", opts.PayloadTier, JournalPayloadOnChange)
+	}
+	if opts.Retention != DefaultJournalRetention {
+		t.Fatalf("default retention = %s, want %s", opts.Retention, DefaultJournalRetention)
+	}
+}
+
 func TestEntityInboxStoreJournalViewsAreIsolated(t *testing.T) {
 	base, st := initEntityInboxTestStore(t)
 	enabled := base.WithJournalOptions(JournalOptions{Enabled: true, EventTier: JournalEventLifecycle})

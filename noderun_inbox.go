@@ -64,6 +64,13 @@ type RunInboxItem struct {
 	Sequence   int64
 	Payload    MessageInterface
 	EnqueuedAt time.Time
+
+	// payloadRaw caches the envelope encoding captured when the item is
+	// admitted. Write-set saves must validate and freeze the encoding before
+	// buffering: an unmarshalable payload is an offer failure in user code,
+	// not a late commit failure after sibling rows have been accepted.
+	payloadRaw    string
+	payloadRawSet bool
 }
 
 // runInboxPayload is the serialized form of a queued message envelope:
@@ -310,35 +317,78 @@ func entityInboxStatus(st entitystore.StoreInterface, ctx context.Context, entit
 	return value, err
 }
 
+// prepareInboxItem assigns the durable row identity and ordering values
+// before the insert is buffered. Write-set callers must know the downstream
+// row ID immediately so the in-memory queue can ack or pipeline-claim that
+// exact row after commit; assigning IDs only when the buffered flush ran left
+// every write-set downstream row untracked.
+func (s *EntityInboxStore) prepareInboxItem(item *RunInboxItem) error {
+	if item == nil {
+		return fmt.Errorf("inbox item is nil")
+	}
+	if !item.payloadRawSet {
+		raw, err := marshalRunInboxPayload(item.Payload)
+		if err != nil {
+			return fmt.Errorf("failed to serialize inbox payload: %w", err)
+		}
+		item.payloadRaw = raw
+		item.payloadRawSet = true
+	}
+	if item.ID == "" {
+		item.ID = entitystore.NewEntity().ID()
+	}
+	if item.EnqueuedAt.IsZero() {
+		item.EnqueuedAt = time.Now()
+	}
+	if item.Sequence == 0 {
+		item.Sequence = s.pacedEnqueueMs()
+	}
+	return nil
+}
+
 // saveInboxItemOn creates the inbox entity inside the given store
 // handle — the pool for autocommit saves, the bound tx store inside a
 // write-set — so a slice's downstream writes join the write-set's
 // atomicity.
-func (s *EntityInboxStore) saveInboxItemOn(st entitystore.StoreInterface, ctx context.Context, item *RunInboxItem) error {
-	raw, err := marshalRunInboxPayload(item.Payload)
-	if err != nil {
-		return fmt.Errorf("failed to serialize inbox payload: %w", err)
+func (s *EntityInboxStore) saveInboxItemOn(st entitystore.StoreInterface, ctx context.Context, item *RunInboxItem, autocommit bool) error {
+	if err := s.prepareInboxItem(item); err != nil {
+		return err
 	}
-	enqueuedAt := item.EnqueuedAt
-	if enqueuedAt.IsZero() {
-		enqueuedAt = time.Now()
+	raw := item.payloadRaw
+	createInboxRow := func(txStore entitystore.StoreInterface) error {
+		entity := entitystore.NewEntity()
+		entity.SetID(item.ID)
+		entity.SetType(noderunInboxEntityType)
+		if err := txStore.EntityCreate(ctx, entity); err != nil {
+			return fmt.Errorf("failed to persist inbox message: %w", err)
+		}
+		if err := txStore.AttributesSet(ctx, item.ID, map[string]string{
+			inboxAttrWorkflowID: item.WorkflowID,
+			inboxAttrNodeID:     item.NodeID,
+			inboxAttrPayload:    raw,
+			inboxAttrStatus:     inboxStatusPending,
+			inboxAttrSeqMs:      strconv.FormatInt(item.Sequence, 10),
+		}); err != nil {
+			return fmt.Errorf("failed to persist inbox message attributes: %w", err)
+		}
+		return nil
 	}
-	seqMs := s.pacedEnqueueMs()
-	entity, err := st.EntityCreateWithTypeAndAttributes(ctx, noderunInboxEntityType, map[string]string{
-		inboxAttrWorkflowID: item.WorkflowID,
-		inboxAttrNodeID:     item.NodeID,
-		inboxAttrPayload:    raw,
-		inboxAttrStatus:     inboxStatusPending,
-		inboxAttrSeqMs:      strconv.FormatInt(seqMs, 10),
-	})
-	if err != nil {
-		return fmt.Errorf("failed to persist inbox message: %w", err)
+	if autocommit {
+		// Autocommit saves are not inside the caller's write-set, but the
+		// entity row and its required attributes are still one logical inbox
+		// row. Keep them atomic; otherwise a crash or attribute failure can
+		// leave a corrupt entity with no sequence/payload that recovery cannot
+		// interpret.
+		if err := st.Transaction(ctx, func(txStore entitystore.StoreInterface) error {
+			return createInboxRow(txStore)
+		}); err != nil {
+			return err
+		}
+	} else if err := createInboxRow(st); err != nil {
+		return err
 	}
-	item.ID = entity.ID()
-	item.Sequence = seqMs
-	item.EnqueuedAt = enqueuedAt
 	if jw := s.journalWriterFor(st); jw != nil {
-		if err := jw.journalArrive(ctx, item, enqueuedAt); err != nil && st == s.store {
+		if err := jw.journalArrive(ctx, item, item.EnqueuedAt); err != nil && autocommit {
 			// Autocommit: a journal failure is reported but does not
 			// fail the hop. In write-sets the caller surfaces the error.
 			log.Printf("warning: traveller journal arrival failed for inbox entity %s: %v", item.ID, err)
@@ -353,7 +403,7 @@ func (s *EntityInboxStore) saveInboxItemOn(st entitystore.StoreInterface, ctx co
 func (s *EntityInboxStore) SaveInboxItem(item *RunInboxItem) error {
 	locked := s.lockSQLiteWrite()
 	defer s.unlockSQLiteWrite(locked)
-	return s.saveInboxItemOn(s.store, context.Background(), item)
+	return s.saveInboxItemOn(s.store, context.Background(), item, true)
 }
 
 // inboxEntityAttributes fetches the inbox attributes of one entity.
@@ -384,6 +434,15 @@ func (s *EntityInboxStore) loadInbox(workflowID, runnerID string) ([]RunInboxIte
 		attrs, err := inboxEntityAttributes(s.store, ctx, e.ID())
 		if err != nil {
 			return nil, fmt.Errorf("failed to read inbox entity attributes: %w", err)
+		}
+		if len(attrs) == 0 {
+			entity, err := s.store.EntityFindByID(ctx, e.ID())
+			if err != nil {
+				return nil, fmt.Errorf("failed to recheck inbox entity: %w", err)
+			}
+			if entity == nil {
+				continue
+			}
 		}
 		if !inboxClaimable(attrs[inboxAttrStatus], runnerID, now) {
 			continue
@@ -486,6 +545,9 @@ func (s *EntityInboxStore) claimInboxItemOn(st entitystore.StoreInterface, ctx c
 	if err != nil {
 		return false, fmt.Errorf("failed to read inbox claim state: %w", err)
 	}
+	if status == "" {
+		return false, nil
+	}
 	desiredExpires := now.Add(ttl)
 	if inboxClaimHeldBy(status, runnerID, desiredExpires) {
 		return true, nil
@@ -498,14 +560,6 @@ func (s *EntityInboxStore) claimInboxItemOn(st entitystore.StoreInterface, ctx c
 		claimedAt: now.Format(time.RFC3339Nano),
 		expires:   desiredExpires.Format(time.RFC3339Nano),
 	}.value()
-	if status == "" {
-		// A missing status attribute cannot be CAS-ed — create it with
-		// the pending default first, then swap in the same handle.
-		if err := st.AttributeSetString(ctx, id, inboxAttrStatus, inboxStatusPending); err != nil {
-			return false, fmt.Errorf("failed to initialize inbox claim state: %w", err)
-		}
-		status = inboxStatusPending
-	}
 	swapped, err := st.AttributeCompareAndSwap(ctx, id, inboxAttrStatus, status, newClaim)
 	if err != nil {
 		return false, fmt.Errorf("failed to claim inbox message: %w", err)
@@ -559,7 +613,10 @@ func (s *EntityInboxStore) DeleteInboxItem(workflowID, id string) error {
 	if !ok {
 		return nil
 	}
-	if _, err := s.store.EntityDelete(ctx, id); err != nil {
+	if err := s.store.Transaction(ctx, func(txStore entitystore.StoreInterface) error {
+		_, err := txStore.EntityDelete(ctx, id)
+		return err
+	}); err != nil {
 		return fmt.Errorf("failed to delete inbox message: %w", err)
 	}
 	return nil
@@ -576,7 +633,10 @@ func (s *EntityInboxStore) DeleteWorkflowInbox(workflowID string) error {
 		return fmt.Errorf("failed to delete workflow inbox: %w", err)
 	}
 	for _, e := range entities {
-		if _, err := s.store.EntityDelete(ctx, e.ID()); err != nil {
+		if err := s.store.Transaction(ctx, func(txStore entitystore.StoreInterface) error {
+			_, err := txStore.EntityDelete(ctx, e.ID())
+			return err
+		}); err != nil {
 			return fmt.Errorf("failed to delete inbox entity %s: %w", e.ID(), err)
 		}
 	}

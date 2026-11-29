@@ -64,7 +64,7 @@ const (
 )
 
 // Journal event granularity tiers (GOD ruling: hop + claim/release
-// lifecycle, configurable). "minimal" is the default.
+// lifecycle, configurable). "lifecycle" is the default.
 const (
 	JournalEventMinimal   = "minimal"
 	JournalEventLifecycle = "lifecycle"
@@ -100,7 +100,7 @@ func (o JournalOptions) normalized() JournalOptions {
 // Normalized returns the options with defaults applied.
 func (o JournalOptions) Normalized() JournalOptions {
 	if o.EventTier == "" {
-		o.EventTier = JournalEventMinimal
+		o.EventTier = JournalEventLifecycle
 	}
 	if o.PayloadTier == "" {
 		o.PayloadTier = JournalPayloadOnChange

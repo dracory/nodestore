@@ -55,13 +55,18 @@ func (w *entityInboxWriteSet) ensureOpen() error {
 }
 
 // SaveInboxItem buffers the transaction-scoped insert of a downstream
-// inbox entity (plus its journal arrival record).
+// inbox entity (plus its journal arrival record). The row ID and ordering
+// sequence are assigned before buffering because the engine's in-memory
+// queue needs them immediately for later ack/pre-claim decisions.
 func (w *entityInboxWriteSet) SaveInboxItem(item *RunInboxItem) error {
 	if err := w.ensureOpen(); err != nil {
 		return err
 	}
+	if err := w.store.prepareInboxItem(item); err != nil {
+		return err
+	}
 	w.ops = append(w.ops, func(ctx context.Context, st entitystore.StoreInterface) error {
-		return w.store.saveInboxItemOn(st, ctx, item)
+		return w.store.saveInboxItemOn(st, ctx, item, false)
 	})
 	return nil
 }
