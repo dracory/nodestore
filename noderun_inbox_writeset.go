@@ -8,6 +8,18 @@ import (
 	"github.com/dracory/entitystore"
 )
 
+// RunInboxWriteSet is the transaction-scoped write side of one
+// processing slice (noderun's InboxWriteSet contract).
+type RunInboxWriteSet interface {
+	SaveInboxItem(item *RunInboxItem) error
+	ClaimInboxItem(workflowID, id, runnerID string, ttl time.Duration) (bool, error)
+	ConfirmInboxClaim(workflowID, id, runnerID string, ttl time.Duration) (bool, error)
+	DeleteInboxItem(workflowID, id string) error
+	RecordJournalSlice(slice *JournalSlice) error
+	Commit() error
+	Rollback() error
+}
+
 // entityInboxWriteSet is the transaction-scoped write side of one
 // processing slice. Operations are buffered and flushed inside a single
 // entitystore Transaction on Commit — the same atomicity contract the
@@ -24,7 +36,7 @@ type entityInboxWriteSet struct {
 // BeginInboxWriteSet starts a buffered write-set. The database clock is
 // probed once here so every claim inside the set uses one consistent
 // "now" (and never probes through a possibly single-connection pool).
-func (s *EntityInboxStore) BeginInboxWriteSet(ctx context.Context) (*entityInboxWriteSet, error) {
+func (s *EntityInboxStore) BeginInboxWriteSet(ctx context.Context) (RunInboxWriteSet, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}

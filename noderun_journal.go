@@ -49,12 +49,18 @@ const (
 	eventFailed    = "failed"
 )
 
-// Lineage edge types.
+// Lineage edge types — exported because the engine's identity-rule
+// table emits the same values.
 const (
-	edgeCopy        = "copy"
-	edgeTransform   = "transform"
-	edgeJoinInput   = "join-input"
-	edgeSynthesized = "synthesized"
+	EdgeCopy        = "copy"
+	EdgeTransform   = "transform"
+	EdgeJoinInput   = "join-input"
+	EdgeSynthesized = "synthesized"
+
+	edgeCopy        = EdgeCopy
+	edgeTransform   = EdgeTransform
+	edgeJoinInput   = EdgeJoinInput
+	edgeSynthesized = EdgeSynthesized
 )
 
 // Journal event granularity tiers (GOD ruling: hop + claim/release
@@ -154,9 +160,10 @@ type entityJournalWriter struct {
 	opts JournalOptions
 }
 
-// parentMsgID extracts the producing instance's envelope ID from a
-// payload's lineage metadata.
-func parentMsgID(p MessageInterface) string {
+// ParentMsgID extracts the producing instance's envelope ID from a
+// payload's lineage metadata (stamped by the payload clone helper on
+// every fan-out copy).
+func ParentMsgID(p MessageInterface) string {
 	if p == nil || p.GetMetadata() == nil {
 		return ""
 	}
@@ -333,7 +340,7 @@ func (w entityJournalWriter) journalArrive(ctx context.Context, item *RunInboxIt
 	}
 	// A recorded parent with no instance entity is a phantom reference —
 	// the instance is a root.
-	parentID := parentMsgID(item.Payload)
+	parentID := ParentMsgID(item.Payload)
 	rootID := instanceID
 	if parentID != "" {
 		resolved, err := w.instanceRoot(ctx, parentID)
@@ -359,15 +366,15 @@ func (w entityJournalWriter) journalArrive(ctx context.Context, item *RunInboxIt
 		"workflow_id":        item.WorkflowID,
 		"root_id":            rootID,
 		"parent_instance_id": parentID,
-		"location_node_id": item.NodeID,
-		"state":            instanceStateQueued,
-		"payload_hash":     hash,
-		"payload_size":     strconv.FormatInt(size, 10),
-		"payload":          text,
-		"claim_owner":      "",
-		"claim_expires_at": "",
-		"created_at":       nowText,
-		"updated_at":       nowText,
+		"location_node_id":   item.NodeID,
+		"state":              instanceStateQueued,
+		"payload_hash":       hash,
+		"payload_size":       strconv.FormatInt(size, 10),
+		"payload":            text,
+		"claim_owner":        "",
+		"claim_expires_at":   "",
+		"created_at":         nowText,
+		"updated_at":         nowText,
 	}, instanceID); err != nil {
 		return fmt.Errorf("journal instance upsert: %w", err)
 	}

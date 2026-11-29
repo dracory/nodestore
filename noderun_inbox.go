@@ -214,7 +214,7 @@ type EntityInboxStore struct {
 	writeSetMu sync.Mutex
 	// enqueueMu + lastEnqueueMs implement the GOD-ruled ms pacing that
 	// gives seq_ms its strict FIFO guarantee within this store instance.
-	enqueueMu    sync.Mutex
+	enqueueMu     sync.Mutex
 	lastEnqueueMs int64
 	// journal holds the resolved traveller-journal options. Enabled=false
 	// means no journal entities are written.
