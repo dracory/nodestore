@@ -148,6 +148,60 @@ func TestRunLocationTravellerLifecycle(t *testing.T) {
 	}
 }
 
+// TestRunLocationHoldVsClaim proves the hold/claim interlock in both
+// orders: a held row refuses new claims, and a row held out from under a
+// live claim transitions to held so the owner's later confirm fails
+// instead of double-delivering.
+func TestRunLocationHoldVsClaim(t *testing.T) {
+	base, _ := initEntityInboxTestStore(t)
+	ctx := context.Background()
+
+	// Order 1: hold first, claim second — the claim must lose.
+	item := &RunInboxItem{WorkflowID: "wf-race", NodeID: "n", Payload: NewMessage().SetPayload("a")}
+	if err := base.SaveInboxItem(item); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	if _, err := base.ApplyRunLocationOperation(ctx, RunLocationOperationRequest{
+		WorkflowID: "wf-race", ItemID: item.ID, Operation: RunLocationOperationHold,
+	}); err != nil {
+		t.Fatalf("hold: %v", err)
+	}
+	claimed, err := base.ClaimInboxItem("wf-race", item.ID, "runner-1", time.Minute)
+	if err != nil {
+		t.Fatalf("claim held row: %v", err)
+	}
+	if claimed {
+		t.Fatal("a held row accepted a claim")
+	}
+
+	// Order 2: claim first, hold second — the hold CAS wins over the
+	// claimed status and parks the row; the owner cannot be re-confirmed.
+	item2 := &RunInboxItem{WorkflowID: "wf-race", NodeID: "n", Payload: NewMessage().SetPayload("b")}
+	if err := base.SaveInboxItem(item2); err != nil {
+		t.Fatalf("save 2: %v", err)
+	}
+	claimed, err = base.ClaimInboxItem("wf-race", item2.ID, "runner-1", time.Minute)
+	if err != nil || !claimed {
+		t.Fatalf("initial claim = %v, %v", claimed, err)
+	}
+	view, err := base.ApplyRunLocationOperation(ctx, RunLocationOperationRequest{
+		WorkflowID: "wf-race", ItemID: item2.ID, Operation: RunLocationOperationHold,
+	})
+	if err != nil {
+		t.Fatalf("hold claimed row: %v", err)
+	}
+	if view.Status != inboxStatusHeld {
+		t.Fatalf("held-claimed status = %q", view.Status)
+	}
+	claimed, err = base.ClaimInboxItem("wf-race", item2.ID, "runner-1", time.Minute)
+	if err != nil {
+		t.Fatalf("owner re-claim held row: %v", err)
+	}
+	if claimed {
+		t.Fatal("the owner re-claimed a row an operator held")
+	}
+}
+
 // TestRunLocationTravellerRetryPreservesEnvelope proves a failed traveller can
 // be retried as the same instance because the failed ack keeps the packed
 // delivery envelope outside the inspectable payload projection.
