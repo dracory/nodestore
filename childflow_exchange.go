@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"maps"
 	"strings"
 )
 
@@ -387,9 +388,7 @@ func ExportChildFlow(w WorkflowInterface, flowRef string) (*ChildFlowExport, err
 	// the resolved label so a legacy name-keyed child flow still exports.
 	meta := map[string]any{}
 	if entity != nil {
-		for k, v := range entity {
-			meta[k] = v
-		}
+		maps.Copy(meta, entity)
 	}
 	if stringOf(meta["id"]) == "" {
 		meta["id"] = flowRef
