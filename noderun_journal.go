@@ -389,21 +389,6 @@ func (w entityJournalWriter) setInstanceState(ctx context.Context, id, state, cl
 	})
 }
 
-// clearTravellerQueue removes the authoritative delivery fields after a
-// traveller is consumed terminally or parked for a later join. The journal
-// entity itself remains as the current-state/history record.
-func (w entityJournalWriter) clearTravellerQueue(ctx context.Context, id string) error {
-	if !w.traveller || id == "" {
-		return nil
-	}
-	return w.st.AttributesSet(ctx, id, map[string]string{
-		travellerAttrQueueStatus:     "",
-		travellerAttrQueuePayload:    "",
-		travellerAttrQueueSequence:   "",
-		travellerAttrQueueEnqueuedAt: "",
-	})
-}
-
 // recordEvent appends one immutable travel event entity when the tier
 // allows it.
 func (w entityJournalWriter) recordEvent(ctx context.Context, ev map[string]string) error {
@@ -777,9 +762,6 @@ func (w entityJournalWriter) RecordJournalSlice(ctx context.Context, slice *Jour
 		if err := w.setInstanceState(ctx, parkedID, instanceStateCompleted, "", "", nowText); err != nil {
 			return fmt.Errorf("journal parked instance consume: %w", err)
 		}
-		if err := w.clearTravellerQueue(ctx, parkedID); err != nil {
-			return fmt.Errorf("journal parked queue clear: %w", err)
-		}
 	}
 
 	if input != "" {
@@ -811,11 +793,10 @@ func (w entityJournalWriter) RecordJournalSlice(ctx context.Context, slice *Jour
 		if err := w.setInstanceState(ctx, input, state, "", "", nowText); err != nil {
 			return fmt.Errorf("journal instance outcome state: %w", err)
 		}
-		if w.traveller && !continuing && !slice.InputHeld {
-			if err := w.clearTravellerQueue(ctx, input); err != nil {
-				return fmt.Errorf("journal input queue clear: %w", err)
-			}
-		}
+		// The queue delivery fields stay untouched here: the trailing
+		// write-set ack op (deleteQueueItemOn) still needs the packed claim
+		// for ConfirmInboxClaim, and performs the terminal queue clear or
+		// the relocated-pending reopen itself.
 	}
 	return nil
 }

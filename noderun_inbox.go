@@ -742,12 +742,21 @@ func (s *EntityInboxStore) deleteQueueItemOn(st entitystore.StoreInterface, ctx 
 	if nodeID != "" && attrs["location_node_id"] != nodeID {
 		return nil
 	}
+	nowText := formatPortableSQLTime(s.now())
 	state := attrs["state"]
 	if state == instanceStateCompleted || state == instanceStateFailed || state == instanceStateParked {
-		return nil
+		// The slice already moved the instance into its terminal/parked
+		// state; the ack only retires the delivery fields.
+		return st.AttributesSet(ctx, id, map[string]string{
+			travellerAttrQueueStatus:     "",
+			travellerAttrQueuePayload:    "",
+			travellerAttrQueueSequence:   "",
+			travellerAttrQueueEnqueuedAt: "",
+			travellerAttrClaimNode:       "",
+			"updated_at":                 nowText,
+		})
 	}
 	status := attrs[travellerAttrQueueStatus]
-	nowText := formatPortableSQLTime(s.now())
 	if _, claimed := parseInboxClaim(status); claimed {
 		// A preserved claim that survived a relocation is the transform
 		// continuation: the slice already wrote the next location, so the

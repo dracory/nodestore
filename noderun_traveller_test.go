@@ -376,3 +376,74 @@ func TestTravellerRollbackLeavesClaim(t *testing.T) {
 		t.Fatalf("released row did not reopen: %v, %d", err, len(items))
 	}
 }
+
+// TestTravellerWriteSetConfirmAndPreclaim exercises the full steady-state
+// slice shape — claim confirm, fan-out saves, ack and the pipelined
+// pre-claim — which previously deadlocked the traversal because the slice
+// recorder cleared the claim evidence before the confirm op ran.
+func TestTravellerWriteSetConfirmAndPreclaim(t *testing.T) {
+	base, _ := initEntityInboxTestStore(t)
+	base.SetJournalOptions(JournalOptions{Enabled: true})
+	base.SetTravellerExecution(true)
+
+	msg := NewMessage().SetPayload("in")
+	SetTravelInstanceID(msg, "inst-in")
+	item := &RunInboxItem{WorkflowID: "wf", NodeID: "fan", Payload: msg}
+	if err := base.SaveInboxItem(item); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := base.ClaimInboxItem("wf", item.ID, "r1", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	ws, err := base.BeginInboxWriteSet(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var childA *RunInboxItem
+	for _, name := range []string{"a", "b"} {
+		c := NewMessage().SetPayload("child-" + name)
+		SetTravelInstanceID(c, "inst-"+name)
+		down := &RunInboxItem{WorkflowID: "wf", NodeID: name, Payload: c}
+		if err := ws.SaveInboxItem(down); err != nil {
+			t.Fatalf("save %s: %v", name, err)
+		}
+		if name == "a" {
+			childA = down
+		}
+	}
+	if err := ws.RecordJournalSlice(&JournalSlice{
+		WorkflowID: "wf", NodeID: "fan", RunnerID: "r1",
+		InstanceID: "inst-in", InputClaimed: true,
+		Emitted: []JournalEmitted{
+			{ToNodeID: "a", InstanceID: "inst-a", ParentID: "inst-in"},
+			{ToNodeID: "b", InstanceID: "inst-b", ParentID: "inst-in"},
+		},
+	}); err != nil {
+		t.Fatalf("slice: %v", err)
+	}
+	if _, err := ws.ConfirmInboxClaim("wf", item.ID, "r1", time.Minute); err != nil {
+		t.Fatalf("confirm buffer: %v", err)
+	}
+	if err := ws.DeleteInboxItem("wf", item.ID); err != nil {
+		t.Fatalf("ack buffer: %v", err)
+	}
+	if _, err := ws.ClaimInboxItem("wf", childA.ID, "r1", time.Minute); err != nil {
+		t.Fatalf("preclaim buffer: %v", err)
+	}
+	if err := ws.Commit(); err != nil {
+		t.Fatalf("commit: %+v", err)
+	}
+	items, err := base.LoadInboxFor("wf", "r1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("queued children = %d, want 2 (inst-a preclaimed, inst-b pending)", len(items))
+	}
+	claimed, err := base.ClaimInboxItem("wf", "inst-b", "r1", time.Minute)
+	if err != nil || !claimed {
+		t.Fatalf("second child not claimable after commit: %v %v", claimed, err)
+	}
+}
