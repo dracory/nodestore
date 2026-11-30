@@ -340,6 +340,13 @@ func (s *EntityInboxStore) setTravellerLocationAttrs(ctx context.Context, st ent
 func (s *EntityInboxStore) applyRunLocationLocked(ctx context.Context, req RunLocationOperationRequest) (*RunLocationView, error) {
 	locked := s.lockSQLiteWrite()
 	defer s.unlockSQLiteWrite(locked)
+	// The database clock probes the pool, so it must be read before the
+	// transaction claims the connection — a probe inside the tx deadlocks
+	// on single-connection SQLite pools (and hazards connection pinning
+	// on larger pools). at/newSeq are stable enough taken a millisecond
+	// earlier: they stamp attrs, not ordering decisions.
+	at := formatPortableSQLTime(s.now())
+	newSeq := strconv.FormatInt(s.pacedEnqueueMs(), 10)
 	var result *RunLocationView
 	err := s.store.Transaction(ctx, func(st entitystore.StoreInterface) error {
 		loc, err := s.runLocationEntityByID(ctx, st, req.WorkflowID, req.ItemID)
@@ -350,8 +357,22 @@ func (s *EntityInboxStore) applyRunLocationLocked(ctx context.Context, req RunLo
 			return fmt.Errorf("run location not found")
 		}
 		view := loc.View
-		at := formatPortableSQLTime(s.now())
-		newSeq := strconv.FormatInt(s.pacedEnqueueMs(), 10)
+		// Operations target only the authoritative active queue states.
+		// Terminal history (completed/deleted traveller instances, parked
+		// state beyond its eligible set, or a legacy row in a state that
+		// admits nothing) is the journal read model — mutating it would
+		// rewrite operator-visible history instead of moving live work.
+		eligible := false
+		for _, action := range locationEligibleActions(view) {
+			if action == req.Operation {
+				eligible = true
+				break
+			}
+		}
+		if !eligible {
+			return fmt.Errorf("location %s (state %q status %q) does not allow operation %q",
+				view.ID, view.State, view.Status, req.Operation)
+		}
 		statusAttr := inboxAttrStatus
 		if view.Kind == RunLocationKindTraveller {
 			statusAttr = travellerAttrQueueStatus

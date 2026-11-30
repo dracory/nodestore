@@ -148,6 +148,46 @@ func TestRunLocationTravellerLifecycle(t *testing.T) {
 	}
 }
 
+// TestRunLocationTerminalRowsRejectOps proves the operator seam targets
+// only authoritative active queue rows: a completed traveller instance is
+// history and rejects every mutation instead of being rewritten to
+// deleted.
+func TestRunLocationTerminalRowsRejectOps(t *testing.T) {
+	base, st := initEntityInboxTestStore(t)
+	base.SetTravellerExecution(true)
+	ctx := context.Background()
+
+	msg := NewMessage().SetPayload("done")
+	SetTravelInstanceID(msg, "instance-history")
+	item := &RunInboxItem{WorkflowID: "wf-hist", NodeID: "node-a", Payload: msg}
+	if err := base.SaveInboxItem(item); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	// Complete the instance the way the ack path does: terminal state,
+	// queue delivery fields cleared.
+	if err := st.AttributesSet(ctx, item.ID, map[string]string{"state": instanceStateCompleted}); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if err := base.DeleteInboxItem("wf-hist", item.ID); err != nil {
+		t.Fatalf("ack: %v", err)
+	}
+
+	for _, op := range []string{
+		RunLocationOperationHold, RunLocationOperationRelease,
+		RunLocationOperationRetry, RunLocationOperationDelete, RunLocationOperationMove,
+	} {
+		if _, err := base.ApplyRunLocationOperation(ctx, RunLocationOperationRequest{
+			WorkflowID: "wf-hist", ItemID: item.ID, Operation: op, TargetNodeID: "node-b",
+		}); err == nil {
+			t.Fatalf("operation %q mutated a completed traveller instance", op)
+		}
+	}
+	attrs := travellerAttrs(t, st, item.ID)
+	if attrs["state"] != instanceStateCompleted {
+		t.Fatalf("completed history was rewritten: state=%q", attrs["state"])
+	}
+}
+
 // TestRunLocationHoldVsClaim proves the hold/claim interlock in both
 // orders: a held row refuses new claims, and a row held out from under a
 // live claim transitions to held so the owner's later confirm fails
