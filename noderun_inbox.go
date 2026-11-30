@@ -177,6 +177,9 @@ func (c inboxClaim) value() string {
 // claim whose embedded lease expired. An unparseable expiry is treated
 // as expired — a corrupt lease must not wedge the row forever.
 func inboxClaimable(status, runnerID string, now time.Time) bool {
+	if status == inboxStatusHeld {
+		return false
+	}
 	claim, ok := parseInboxClaim(status)
 	if !ok {
 		return true
@@ -746,15 +749,20 @@ func (s *EntityInboxStore) deleteQueueItemOn(st entitystore.StoreInterface, ctx 
 	state := attrs["state"]
 	if state == instanceStateCompleted || state == instanceStateFailed || state == instanceStateParked {
 		// The slice already moved the instance into its terminal/parked
-		// state; the ack only retires the delivery fields.
-		return st.AttributesSet(ctx, id, map[string]string{
+		// state; the ack only retires the active delivery fields. Failed rows
+		// retain their packed envelope so an operator retry preserves the
+		// original delivery instead of fabricating a new message.
+		updates := map[string]string{
 			travellerAttrQueueStatus:     "",
-			travellerAttrQueuePayload:    "",
 			travellerAttrQueueSequence:   "",
 			travellerAttrQueueEnqueuedAt: "",
 			travellerAttrClaimNode:       "",
 			"updated_at":                 nowText,
-		})
+		}
+		if state != instanceStateFailed {
+			updates[travellerAttrQueuePayload] = ""
+		}
+		return st.AttributesSet(ctx, id, updates)
 	}
 	status := attrs[travellerAttrQueueStatus]
 	if _, claimed := parseInboxClaim(status); claimed {

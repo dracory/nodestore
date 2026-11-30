@@ -13,18 +13,23 @@ import (
 // traveller instance. Payload text is deliberately absent: inspection exposes
 // hash/size metadata only.
 type JournalInstanceView struct {
-	ID               string `json:"id"`
-	WorkflowID       string `json:"workflow_id"`
-	RootID           string `json:"root_id"`
-	ParentInstanceID string `json:"parent_instance_id"`
-	LocationNodeID   string `json:"location_node_id"`
-	State            string `json:"state"`
-	PayloadHash      string `json:"payload_hash"`
-	PayloadSize      int64  `json:"payload_size"`
-	ClaimOwner       string `json:"claim_owner"`
-	ClaimExpiresAt   string `json:"claim_expires_at"`
-	CreatedAt        string `json:"created_at"`
-	UpdatedAt        string `json:"updated_at"`
+	ID               string   `json:"id"`
+	WorkflowID       string   `json:"workflow_id"`
+	RootID           string   `json:"root_id"`
+	ParentInstanceID string   `json:"parent_instance_id"`
+	LocationNodeID   string   `json:"location_node_id"`
+	State            string   `json:"state"`
+	PayloadHash      string   `json:"payload_hash"`
+	PayloadSize      int64    `json:"payload_size"`
+	ClaimOwner       string   `json:"claim_owner"`
+	ClaimExpiresAt   string   `json:"claim_expires_at"`
+	QueueStatus      string   `json:"queue_status"`
+	QueueSequence    int64    `json:"queue_sequence"`
+	QueueEnqueuedAt  string   `json:"queue_enqueued_at"`
+	Held             bool     `json:"held"`
+	EligibleActions  []string `json:"eligible_actions"`
+	CreatedAt        string   `json:"created_at"`
+	UpdatedAt        string   `json:"updated_at"`
 }
 
 // JournalEventView is one immutable hop/lifecycle event in a traveller
@@ -39,6 +44,7 @@ type JournalEventView struct {
 	ToNodeID    string `json:"to_node_id"`
 	Port        string `json:"port"`
 	RunnerID    string `json:"runner_id"`
+	Operator    string `json:"operator"`
 	Reason      string `json:"reason"`
 	PayloadHash string `json:"payload_hash"`
 	PayloadSize int64  `json:"payload_size"`
@@ -81,7 +87,12 @@ func journalInstanceFromAttrs(id string, attrs map[string]string) (JournalInstan
 	if err != nil {
 		return JournalInstanceView{}, err
 	}
-	return JournalInstanceView{
+	seq, err := journalInt64(attrs[travellerAttrQueueSequence])
+	if err != nil {
+		return JournalInstanceView{}, err
+	}
+	status := attrs[travellerAttrQueueStatus]
+	view := JournalInstanceView{
 		ID:               id,
 		WorkflowID:       attrs["workflow_id"],
 		RootID:           attrs["root_id"],
@@ -92,9 +103,16 @@ func journalInstanceFromAttrs(id string, attrs map[string]string) (JournalInstan
 		PayloadSize:      size,
 		ClaimOwner:       attrs["claim_owner"],
 		ClaimExpiresAt:   attrs["claim_expires_at"],
+		QueueStatus:      status,
+		QueueSequence:    seq,
+		QueueEnqueuedAt:  attrs[travellerAttrQueueEnqueuedAt],
+		Held:             status == inboxStatusHeld || attrs["state"] == instanceStateParked,
 		CreatedAt:        attrs["created_at"],
 		UpdatedAt:        attrs["updated_at"],
-	}, nil
+	}
+	locationView := RunLocationView{ID: id, State: view.State, Status: status}
+	view.EligibleActions = locationEligibleActions(locationView)
+	return view, nil
 }
 
 func journalEventFromAttrs(id string, attrs map[string]string) (JournalEventView, error) {
@@ -112,6 +130,7 @@ func journalEventFromAttrs(id string, attrs map[string]string) (JournalEventView
 		ToNodeID:    attrs["to_node_id"],
 		Port:        attrs["port"],
 		RunnerID:    attrs["runner_id"],
+		Operator:    attrs["operator"],
 		Reason:      attrs["reason"],
 		PayloadHash: attrs["payload_hash"],
 		PayloadSize: size,
