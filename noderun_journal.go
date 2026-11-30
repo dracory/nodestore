@@ -326,10 +326,19 @@ func (w entityJournalWriter) upsertInstance(ctx context.Context, inst map[string
 			// A one-to-one hop relocates the same traveller while its claim is
 			// still owned by the active slice. Preserve the packed claim until
 			// the write-set ack converts it back to pending at the new location.
+			// A re-stage at the SAME node is different: the queue/checkpoint
+			// node's own drainer owns the row now, so the consumed claim is
+			// released back to pending and the claim provenance cleared.
 			if queueStatus, _, err := w.st.AttributeGetString(ctx, instanceID, travellerAttrQueueStatus); err != nil {
 				return err
 			} else if _, claimed := parseInboxClaim(queueStatus); claimed {
-				inst[travellerAttrQueueStatus] = queueStatus
+				if oldLocation, _, locErr := w.st.AttributeGetString(ctx, instanceID, "location_node_id"); locErr != nil {
+					return locErr
+				} else if oldLocation != inst["location_node_id"] {
+					inst[travellerAttrQueueStatus] = queueStatus
+				} else {
+					inst[travellerAttrClaimNode] = ""
+				}
 			}
 		}
 		mutable := map[string]string{
@@ -341,7 +350,7 @@ func (w entityJournalWriter) upsertInstance(ctx context.Context, inst map[string
 			"claim_expires_at": inst["claim_expires_at"],
 			"updated_at":       inst["updated_at"],
 		}
-		for _, key := range []string{travellerAttrQueueStatus, travellerAttrQueuePayload, travellerAttrQueueSequence, travellerAttrQueueEnqueuedAt} {
+		for _, key := range []string{travellerAttrQueueStatus, travellerAttrQueuePayload, travellerAttrQueueSequence, travellerAttrQueueEnqueuedAt, travellerAttrClaimNode} {
 			if _, ok := inst[key]; ok {
 				mutable[key] = inst[key]
 			}
