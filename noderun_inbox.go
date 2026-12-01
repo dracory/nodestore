@@ -839,6 +839,18 @@ func (s *EntityInboxStore) DeleteWorkflowInbox(workflowID string) error {
 			return fmt.Errorf("failed to delete inbox entity %s: %w", e.ID(), err)
 		}
 	}
+	timerEntities, err := s.store.EntityListByAttribute(ctx, noderunTimerEntityType, timerAttrWorkflowID, workflowID)
+	if err != nil {
+		return fmt.Errorf("failed to list workflow timers: %w", err)
+	}
+	for _, e := range timerEntities {
+		if err := s.store.Transaction(ctx, func(txStore entitystore.StoreInterface) error {
+			_, err := txStore.EntityDelete(ctx, e.ID())
+			return err
+		}); err != nil {
+			return fmt.Errorf("failed to delete timer entity %s: %w", e.ID(), err)
+		}
+	}
 	return s.deleteWorkflowJournal(ctx, workflowID)
 }
 

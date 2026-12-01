@@ -36,17 +36,21 @@ const (
 	instanceStateParked    = "parked"
 	instanceStateCompleted = "completed"
 	instanceStateFailed    = "failed"
+	instanceStateTimer     = "timer"
 )
 
 // Travel event types.
 const (
-	eventCreated   = "created"
-	eventArrived   = "arrived"
-	eventClaimed   = "claimed"
-	eventDeparted  = "departed"
-	eventReleased  = "released"
-	eventCompleted = "completed"
-	eventFailed    = "failed"
+	eventCreated        = "created"
+	eventArrived        = "arrived"
+	eventClaimed        = "claimed"
+	eventDeparted       = "departed"
+	eventReleased       = "released"
+	eventCompleted      = "completed"
+	eventFailed         = "failed"
+	eventTimerHeld      = "timer-held"
+	eventTimerFired     = "timer-fired"
+	eventTimerCancelled = "timer-cancelled"
 )
 
 // Authoritative traveller-queue attributes live on the same journal-instance
@@ -225,7 +229,12 @@ type JournalSlice struct {
 	// queued at the same node for that node's dedicated drainer instead of
 	// being completed by the generic traversal.
 	InputHeld bool
-	Err       string
+	// InputTimer marks timer staging: the consumed traveller is held by a
+	// durable timer row instead of being completed by the generic traversal.
+	InputTimer bool
+	// TimerFired marks execution of a materialized timer control row.
+	TimerFired bool
+	Err        string
 }
 
 // entityJournalWriter issues journal entity writes through one store
@@ -781,6 +790,11 @@ func (w entityJournalWriter) RecordJournalSlice(ctx context.Context, slice *Jour
 			eventType = eventFailed
 			state = instanceStateFailed
 			reason = slice.Err
+		} else if slice.TimerFired {
+			eventType = eventTimerFired
+		} else if slice.InputTimer {
+			eventType = eventTimerHeld
+			state = instanceStateTimer
 		} else if slice.InputHeld {
 			state = instanceStateQueued
 		} else if slice.InputParked {

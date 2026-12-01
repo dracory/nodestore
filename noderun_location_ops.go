@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/dracory/entitystore"
 )
@@ -17,6 +18,7 @@ import (
 const (
 	RunLocationKindInbox     = "inbox"
 	RunLocationKindTraveller = "traveller"
+	RunLocationKindTimer     = "timer"
 )
 
 const (
@@ -61,6 +63,10 @@ type RunLocationView struct {
 	Held            bool     `json:"held"`
 	EligibleActions []string `json:"eligible_actions"`
 	UpdatedAt       string   `json:"updated_at"`
+	DueAt           string   `json:"due_at,omitempty"`
+	Action          string   `json:"action,omitempty"`
+	TimerKey        string   `json:"timer_key,omitempty"`
+	TimerGroup      string   `json:"timer_group,omitempty"`
 }
 
 // RunLocationOperationRequest is one operator mutation. ItemID is the durable
@@ -88,12 +94,18 @@ func locationStatus(kind string, attrs map[string]string) string {
 	if kind == journalInstanceEntityType {
 		return attrs[travellerAttrQueueStatus]
 	}
+	if kind == noderunTimerEntityType {
+		return attrs[timerAttrStatus]
+	}
 	return attrs[inboxAttrStatus]
 }
 
 func locationNode(kind string, attrs map[string]string) string {
 	if kind == journalInstanceEntityType {
 		return attrs["location_node_id"]
+	}
+	if kind == noderunTimerEntityType {
+		return attrs[timerAttrNodeID]
 	}
 	return attrs[inboxAttrNodeID]
 }
@@ -102,6 +114,9 @@ func locationSequence(kind string, attrs map[string]string) int64 {
 	key := inboxAttrSeqMs
 	if kind == journalInstanceEntityType {
 		key = travellerAttrQueueSequence
+	}
+	if kind == noderunTimerEntityType {
+		key = timerAttrSequence
 	}
 	seq, _ := strconv.ParseInt(attrs[key], 10, 64)
 	return seq
@@ -120,11 +135,23 @@ func locationPayloadRaw(kind string, attrs map[string]string) string {
 	if kind == journalInstanceEntityType {
 		return attrs[travellerAttrQueuePayload]
 	}
+	if kind == noderunTimerEntityType {
+		return attrs[timerAttrPayload]
+	}
 	return attrs[inboxAttrPayload]
 }
 
 func locationEligibleActions(view RunLocationView) []string {
 	actions := []string{}
+	if view.Kind == RunLocationKindTimer {
+		if view.State != instanceStateTimer {
+			return actions
+		}
+		if _, materialized := timerMaterializedOwner(view.Status); materialized {
+			return actions
+		}
+		return []string{RunLocationOperationRelease, RunLocationOperationDelete}
+	}
 	switch {
 	case view.State == instanceStateDeleted:
 	case view.State == instanceStateFailed:
@@ -143,6 +170,9 @@ func runLocationViewFromAttrs(entity entitystore.EntityInterface, kind string, a
 	state := attrs["state"]
 	if kind == noderunInboxEntityType {
 		state = instanceStateQueued
+	}
+	if kind == noderunTimerEntityType {
+		state = instanceStateTimer
 	}
 	size, err := journalInt64(attrs["payload_size"])
 	if err != nil {
@@ -167,6 +197,16 @@ func runLocationViewFromAttrs(entity entitystore.EntityInterface, kind string, a
 	}
 	if kind == noderunInboxEntityType {
 		view.Kind = RunLocationKindInbox
+	} else if kind == noderunTimerEntityType {
+		view.Kind = RunLocationKindTimer
+		view.DueAt = attrs[timerAttrDueAt]
+		view.Action = attrs[timerAttrAction]
+		view.TimerKey = attrs[timerAttrKey]
+		view.TimerGroup = attrs[timerAttrGroup]
+		if claim, ok := parseInboxClaim(status); ok {
+			view.ClaimOwner = claim.runner
+			view.ClaimExpiresAt = claim.expires
+		}
 	} else {
 		view.Kind = RunLocationKindTraveller
 	}
@@ -183,7 +223,7 @@ func (s *EntityInboxStore) runLocationEntityByID(ctx context.Context, st entitys
 		return nil, err
 	}
 	kind := entity.GetType()
-	if kind != noderunInboxEntityType && kind != journalInstanceEntityType {
+	if kind != noderunInboxEntityType && kind != journalInstanceEntityType && kind != noderunTimerEntityType {
 		return nil, nil
 	}
 	attrs, err := inboxEntityAttributes(st, ctx, itemID)
@@ -253,7 +293,7 @@ func (s *EntityInboxStore) RunLocations(ctx context.Context, workflowID string) 
 	if s == nil || s.store == nil || workflowID == "" {
 		return out, nil
 	}
-	for _, entityType := range []string{noderunInboxEntityType, journalInstanceEntityType} {
+	for _, entityType := range []string{noderunInboxEntityType, journalInstanceEntityType, noderunTimerEntityType} {
 		entities, err := s.store.EntityListByAttribute(ctx, entityType, "workflow_id", workflowID)
 		if err != nil {
 			return nil, fmt.Errorf("run location list %s: %w", entityType, err)
@@ -275,6 +315,11 @@ func (s *EntityInboxStore) RunLocations(ctx context.Context, workflowID string) 
 					continue
 				}
 				if view.State == instanceStateDeleted || view.State == instanceStateCompleted {
+					continue
+				}
+			}
+			if entityType == noderunTimerEntityType {
+				if _, materialized := timerMaterializedOwner(view.Status); materialized {
 					continue
 				}
 			}
@@ -390,6 +435,53 @@ func (s *EntityInboxStore) applyRunLocationLocked(ctx context.Context, req RunLo
 		record := func(eventType string) error {
 			if err := s.recordRunLocationEvent(ctx, st, view, req, eventType, at); err != nil {
 				return fmt.Errorf("operator lifecycle event: %w", err)
+			}
+			return nil
+		}
+
+		if view.Kind == RunLocationKindTimer {
+			switch req.Operation {
+			case RunLocationOperationRelease:
+				if err := st.AttributesSet(ctx, view.ID, map[string]string{
+					timerAttrStatus:    RunTimerStatusPending,
+					timerAttrDueAt:     time.Now().UTC().Format(time.RFC3339Nano),
+					timerAttrUpdatedAt: at,
+				}); err != nil {
+					return err
+				}
+				if err := record(eventReleased); err != nil {
+					return err
+				}
+			case RunLocationOperationDelete:
+				// Operator delete drops the parked message with the row, so the
+				// held instance must be terminally resolved here just as reset
+				// and coalescing cancellation do — otherwise it lingers as
+				// phantom timer-held work with no row behind it.
+				timerAttrs, err := inboxEntityAttributes(st, ctx, view.ID)
+				if err != nil {
+					return err
+				}
+				if err := s.resolveRunTimerInstance(st, ctx, req.WorkflowID, view.NodeID, runTimerPayloadInstanceIDFromRaw(timerAttrs[timerAttrPayload]), "timer-cancelled"); err != nil {
+					return err
+				}
+				if _, err := st.EntityDelete(ctx, view.ID); err != nil {
+					return err
+				}
+				if err := record(eventDeleted); err != nil {
+					return err
+				}
+				view.State, view.Status = instanceStateDeleted, ""
+			default:
+				return fmt.Errorf("run timer location does not allow operation %q", req.Operation)
+			}
+			updated, err := s.runLocationEntityByID(ctx, st, req.WorkflowID, req.ItemID)
+			if err != nil {
+				return err
+			}
+			if updated != nil {
+				result = &updated.View
+			} else if req.Operation == RunLocationOperationDelete {
+				result = &view
 			}
 			return nil
 		}
