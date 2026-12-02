@@ -8,8 +8,6 @@ github.com/dracory/dataobject v1.8.1 h1:SmueGjpWWKA+/prMONgt+i8qOkGy4+RzXwOUVQlw
 github.com/dracory/dataobject v1.8.1/go.mod h1:R6COTPNDPMBBsIKjBHE+M04K53VUYwzR8vln/FEKqzo=
 github.com/dracory/entitystore v1.26.1 h1:oQSgRe4M/B893O+KLNrgCt+vYxQ4NZuKokZqxPAHBYI=
 github.com/dracory/entitystore v1.26.1/go.mod h1:GwNZejeaOsB9XdzvN95gA0G5YjaaeLuphYUNIr+RGJ8=
-github.com/dracory/neat v0.63.1 h1:GajkMb08Qmntaex6EL2SYvrKBf7Ff7mOPC5PDPtDW9Y=
-github.com/dracory/neat v0.63.1/go.mod h1:UXvxqury++bQeOxCYrhn3aecITIrz5G+Q6H6s890mTk=
 github.com/dracory/neat v0.63.2 h1:DoGe6SLWfDtL6ohIBRpkLHrRPOtAZLEBegi3a9RYRgE=
 github.com/dracory/neat v0.63.2/go.mod h1:UXvxqury++bQeOxCYrhn3aecITIrz5G+Q6H6s890mTk=
 github.com/dromara/carbon/v2 v2.7.2 h1:Rih5G1b7QK8SKw1VrvISpqAglKtOCAWpXU8qBaaYQ+c=

@@ -6,13 +6,13 @@ require (
 	github.com/dracory/entitystore v1.26.1
 	github.com/dracory/neat v0.63.2
 	github.com/dromara/carbon/v2 v2.7.2
+	github.com/google/uuid v1.6.0
 	modernc.org/sqlite v1.63.0
 )
 
 require (
 	github.com/dracory/dataobject v1.8.1 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
-	github.com/google/uuid v1.6.0 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
 	github.com/ncruces/go-strftime v1.1.0 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
