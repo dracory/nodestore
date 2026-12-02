@@ -478,3 +478,65 @@ func TestNodeREDComponentInstanceBoundaryRoundTrip(t *testing.T) {
 	}
 	assertCanonical(w2, "round-trip re-import")
 }
+
+// TestNodeREDValueTypeTranslation proves typed-input abbreviations are
+// canonical at the internal boundary and translated back to Node-RED
+// spellings on export, including nested typed-input rows.
+func TestNodeREDValueTypeTranslation(t *testing.T) {
+	flowJSON := `[
+		{"id":"tab1","type":"tab","label":"Main"},
+		{"id":"inj","type":"inject","z":"tab1","payload":"1","payloadType":"num","props":[{"p":"payload","v":"2","vt":"num"}],"wires":[[]]}
+	]`
+	w, err := ImportNodeRED([]byte(flowJSON))
+	if err != nil {
+		t.Fatalf("import failed: %v", err)
+	}
+	inject := nodeByType(w, "inject")
+	if inject == nil {
+		t.Fatal("inject node missing")
+	}
+	if got := inject.GetData()["payloadType"]; got != "string" && got != "number" {
+		t.Fatalf("payloadType should be canonical, got %#v", got)
+	}
+	if got := inject.GetData()["payloadType"]; got != "number" {
+		t.Fatalf("payloadType num should canonicalize to number, got %#v", got)
+	}
+	props, _ := inject.GetData()["props"].([]any)
+	if len(props) != 1 {
+		t.Fatalf("props missing after import: %#v", inject.GetData()["props"])
+	}
+	prop, _ := props[0].(map[string]any)
+	if got := prop["vt"]; got != "number" {
+		t.Fatalf("nested vt should canonicalize to number, got %#v", got)
+	}
+
+	raw, err := ExportNodeRED(w)
+	if err != nil {
+		t.Fatalf("export failed: %v", err)
+	}
+	var exported []map[string]any
+	if err := json.Unmarshal(raw, &exported); err != nil {
+		t.Fatalf("exported JSON invalid: %v", err)
+	}
+	var out map[string]any
+	for _, item := range exported {
+		if item["type"] == "inject" {
+			out = item
+		}
+	}
+	if out == nil {
+		t.Fatalf("exported inject missing: %s", raw)
+	}
+	if got := out["payloadType"]; got != "num" {
+		t.Fatalf("payloadType should export as num, got %#v", got)
+	}
+	outProps, _ := out["props"].([]any)
+	outProp, _ := outProps[0].(map[string]any)
+	if got := outProp["vt"]; got != "num" {
+		t.Fatalf("nested vt should export as num, got %#v", got)
+	}
+	// Internal canonical data must survive export without being mutated.
+	if got := inject.GetData()["payloadType"]; got != "number" {
+		t.Fatalf("export mutated internal payloadType: %#v", got)
+	}
+}

@@ -414,6 +414,7 @@ func nodeREDToNode(obj map[string]any, flow string) (NodeInterface, []EdgeInterf
 		}
 		data[k] = v
 	}
+	translateNodeREDValueTypes(data, NodeREDValueTypeToCanonical)
 	if node.GetType() == "linkCall" {
 		importLinkCallData(data)
 	}
@@ -457,6 +458,7 @@ func nodeREDNodeToInternal(obj map[string]any) (map[string]any, []any) {
 		}
 		data[k] = v
 	}
+	translateNodeREDValueTypes(data, NodeREDValueTypeToCanonical)
 	if inner["type"] == "linkCall" {
 		importLinkCallData(data)
 	}
@@ -602,7 +604,9 @@ func ExportNodeRED(w WorkflowInterface) ([]byte, error) {
 	}
 
 	emitNode := func(obj map[string]any, n NodeInterface, z string) {
-		for k, v := range n.GetData() {
+		data := deepCopyNodeData(n.GetData())
+		translateNodeREDValueTypes(data, CanonicalValueTypeToNodeRED)
+		for k, v := range data {
 			// Credential fields never leave the server (Node-RED strips
 			// them from exported flows); sentinel markers go too.
 			if k == "childFlow" || k == "childFlowName" || k == componentEnvKey ||
