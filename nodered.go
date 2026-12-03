@@ -54,26 +54,26 @@ func nodeREDTabID(flow string) string {
 // file) need no entry — they import verbatim. Types with no engine
 // equivalent stay untouched and land as unknown nodes.
 var nodeREDTypeToInternal = map[string]string{
-	"http in":            "httpTrigger",
-	"http response":      "httpResponse",
-	"http request":       "httpRequest",
-	"link in":            "linkIn",
-	"link out":           "linkOut",
-	"link call":          "linkCall",
-	"mqtt in":            "mqttIn",
-	"mqtt out":           "mqttOut",
-	"mqtt-broker":        "mqttBroker",
-	"tcp in":             "tcpIn",
-	"tcp out":            "tcpOut",
-	"tcp request":        "tcpRequest",
-	"tls-config":         "tlsConfig",
-	"udp in":             "udpIn",
-	"udp out":            "udpOut",
-	"websocket in":       "websocketIn",
-	"websocket out":      "websocketOut",
-	"websocket-listener": "websocketListener",
-	"websocket-client":   "websocketClient",
-	"file in":            "fileIn",
+	"http in":            NodeTypeHTTPTrigger,
+	"http response":      NodeTypeHTTPResponse,
+	"http request":       NodeTypeHTTPRequest,
+	"link in":            NodeTypeLinkIn,
+	"link out":           NodeTypeLinkOut,
+	"link call":          NodeTypeLinkCall,
+	"mqtt in":            NodeTypeMQTTIn,
+	"mqtt out":           NodeTypeMQTTOut,
+	"mqtt-broker":        NodeTypeMQTTBroker,
+	"tcp in":             NodeTypeTCPIn,
+	"tcp out":            NodeTypeTCPOut,
+	"tcp request":        NodeTypeTCPRequest,
+	"tls-config":         NodeTypeTLSConfig,
+	"udp in":             NodeTypeUDPIn,
+	"udp out":            NodeTypeUDPOut,
+	"websocket in":       NodeTypeWebSocketIn,
+	"websocket out":      NodeTypeWebSocketOut,
+	"websocket-listener": NodeTypeWebSocketListener,
+	"websocket-client":   NodeTypeWebSocketClient,
+	"file in":            NodeTypeFileIn,
 }
 
 // internalTypeToNodeRED is the inverse of nodeREDTypeToInternal, used on
@@ -415,7 +415,7 @@ func nodeREDToNode(obj map[string]any, flow string) (NodeInterface, []EdgeInterf
 		data[k] = v
 	}
 	translateNodeREDValueTypes(data, NodeREDValueTypeToCanonical)
-	if node.GetType() == "linkCall" {
+	if node.GetType() == NodeTypeLinkCall {
 		importLinkCallData(data)
 	}
 	if flow != "" {
@@ -459,7 +459,7 @@ func nodeREDNodeToInternal(obj map[string]any) (map[string]any, []any) {
 		data[k] = v
 	}
 	translateNodeREDValueTypes(data, NodeREDValueTypeToCanonical)
-	if inner["type"] == "linkCall" {
+	if inner["type"] == NodeTypeLinkCall {
 		importLinkCallData(data)
 	}
 
@@ -622,7 +622,7 @@ func ExportNodeRED(w WorkflowInterface) ([]byte, error) {
 		}
 		obj["x"] = n.GetPositionX()
 		obj["y"] = n.GetPositionY()
-		if n.GetType() == "linkCall" {
+		if n.GetType() == NodeTypeLinkCall {
 			exportLinkCallData(obj)
 		}
 	}
@@ -676,7 +676,7 @@ func ExportNodeRED(w WorkflowInterface) ([]byte, error) {
 				obj["z"] = n.GetID()
 				obj["x"] = inner.GetPositionX()
 				obj["y"] = inner.GetPositionY()
-				if inner.GetType() == "linkCall" {
+				if inner.GetType() == NodeTypeLinkCall {
 					exportLinkCallData(obj)
 				}
 				obj["wires"] = wiresOf(inner.GetID(), innerEdges)

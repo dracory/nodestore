@@ -103,15 +103,15 @@ var credentialKeys = struct {
 	sync.RWMutex
 	m map[string][]string
 }{m: map[string][]string{
-	"httpRequest": {"username", "password"},
-	"mqttIn":      {"username", "password"},
-	"mqttOut":     {"username", "password"},
-	"mqttBroker":  {"user", "password"},
-	"mailIn":      {"username", "password"},
-	"mailOut":     {"username", "password"},
-	"queue":       {"password"},
-	"fsIn":        {"password"},
-	"fsOut":       {"password"},
+	NodeTypeHTTPRequest: {"username", "password"},
+	NodeTypeMQTTIn:      {"username", "password"},
+	NodeTypeMQTTOut:     {"username", "password"},
+	NodeTypeMQTTBroker:  {"user", "password"},
+	NodeTypeMailIn:      {"username", "password"},
+	NodeTypeMailOut:     {"username", "password"},
+	NodeTypeQueue:       {"password"},
+	NodeTypeFSIn:        {"password"},
+	NodeTypeFSOut:       {"password"},
 }}
 
 // RegisterCredentialKeys marks config keys of a node type as

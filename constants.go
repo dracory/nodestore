@@ -11,6 +11,39 @@ const EntityTypeWorkflow = "workflow"
 const EntityTypeWorkflowGroup = "workflow_group"
 const EntityTypeContextValue = "context_value"
 
+// Canonical node type IDs recognized by storage-level import/export and
+// credential handling. Node-RED wire spellings (for example "http in"
+// or "websocket-listener") are translated to these values at the import
+// boundary and back on export. Node packs may define additional IDs;
+// this is not the complete node registry.
+const (
+	NodeTypeFileIn            = "fileIn"
+	NodeTypeFSIn              = "fsIn"
+	NodeTypeFSOut             = "fsOut"
+	NodeTypeHTTPRequest       = "httpRequest"
+	NodeTypeHTTPResponse      = "httpResponse"
+	NodeTypeHTTPTrigger       = "httpTrigger"
+	NodeTypeLinkCall          = "linkCall"
+	NodeTypeLinkIn            = "linkIn"
+	NodeTypeLinkOut           = "linkOut"
+	NodeTypeMailIn            = "mailIn"
+	NodeTypeMailOut           = "mailOut"
+	NodeTypeMQTTBroker        = "mqttBroker"
+	NodeTypeMQTTIn            = "mqttIn"
+	NodeTypeMQTTOut           = "mqttOut"
+	NodeTypeQueue             = "queue"
+	NodeTypeTCPIn             = "tcpIn"
+	NodeTypeTCPOut            = "tcpOut"
+	NodeTypeTCPRequest        = "tcpRequest"
+	NodeTypeTLSConfig         = "tlsConfig"
+	NodeTypeUDPIn             = "udpIn"
+	NodeTypeUDPOut            = "udpOut"
+	NodeTypeWebSocketClient   = "websocketClient"
+	NodeTypeWebSocketIn       = "websocketIn"
+	NodeTypeWebSocketListener = "websocketListener"
+	NodeTypeWebSocketOut      = "websocketOut"
+)
+
 // Attribute keys (persisted in the entity store attributes table)
 const ATTRIBUTE_ACTOR = "actor"
 const ATTRIBUTE_DATA = "data"
