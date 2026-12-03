@@ -605,7 +605,7 @@ func ExportNodeRED(w WorkflowInterface) ([]byte, error) {
 
 	emitNode := func(obj map[string]any, n NodeInterface, z string) {
 		data := deepCopyNodeData(n.GetData())
-		translateNodeREDValueTypes(data, CanonicalValueTypeToNodeRED)
+		translateNodeREDValueTypesForExport(data, n.GetType())
 		for k, v := range data {
 			// Credential fields never leave the server (Node-RED strips
 			// them from exported flows); sentinel markers go too.
@@ -662,7 +662,9 @@ func ExportNodeRED(w WorkflowInterface) ([]byte, error) {
 					continue
 				}
 				obj := map[string]any{}
-				for k, v := range inner.GetData() {
+				data := deepCopyNodeData(inner.GetData())
+				translateNodeREDValueTypesForExport(data, inner.GetType())
+				for k, v := range data {
 					if k == componentEnvKey ||
 						IsCredentialKey(inner.GetType(), k) || IsCredentialSentinel(v) {
 						continue

@@ -540,3 +540,233 @@ func TestNodeREDValueTypeTranslation(t *testing.T) {
 		t.Fatalf("export mutated internal payloadType: %#v", got)
 	}
 }
+
+// TestNodeREDValueTypeTranslationInsideSubflow proves internal nodes of
+// component definitions follow the same inverse translation path as
+// top-level nodes on Node-RED export.
+func TestNodeREDValueTypeTranslationInsideSubflow(t *testing.T) {
+	flowJSON := "[" +
+		"{\"id\":\"tab1\",\"type\":\"tab\",\"label\":\"Main\"}," +
+		"{\"id\":\"def1\",\"type\":\"subflow\",\"name\":\"Wrap\",\"in\":[],\"out\":[],\"env\":[]}," +
+		"{\"id\":\"innerInj\",\"type\":\"inject\",\"z\":\"def1\",\"payload\":\"1\",\"payloadType\":\"num\",\"props\":[{\"p\":\"payload\",\"v\":\"2\",\"vt\":\"num\"}],\"wires\":[[]]}" +
+		"]"
+	w, err := ImportNodeRED([]byte(flowJSON))
+	if err != nil {
+		t.Fatalf("import failed: %v", err)
+	}
+	def := nodeByType(w, componentDefNodeType)
+	if def == nil {
+		t.Fatal("component definition missing")
+	}
+	innerNodes := arrayOf(def.GetData()["nodes"])
+	if len(innerNodes) != 1 {
+		t.Fatalf("inner nodes missing after import: %#v", def.GetData()["nodes"])
+	}
+	inner, _ := innerNodes[0].(map[string]any)
+	data, _ := inner["data"].(map[string]any)
+	if got := data["payloadType"]; got != "number" {
+		t.Fatalf("inner payloadType should import as canonical number, got %#v", got)
+	}
+	props, _ := data["props"].([]any)
+	prop, _ := props[0].(map[string]any)
+	if got := prop["vt"]; got != "number" {
+		t.Fatalf("inner nested vt should import as canonical number, got %#v", got)
+	}
+
+	raw, err := ExportNodeRED(w)
+	if err != nil {
+		t.Fatalf("export failed: %v", err)
+	}
+	var exported []map[string]any
+	if err := json.Unmarshal(raw, &exported); err != nil {
+		t.Fatalf("exported JSON invalid: %v", err)
+	}
+	var out map[string]any
+	for _, item := range exported {
+		if item["type"] == "inject" {
+			out = item
+		}
+	}
+	if out == nil {
+		t.Fatalf("exported inner inject missing: %s", raw)
+	}
+	if got := out["payloadType"]; got != "num" {
+		t.Fatalf("inner payloadType should export as num, got %#v", got)
+	}
+	outProps, _ := out["props"].([]any)
+	outProp, _ := outProps[0].(map[string]any)
+	if got := outProp["vt"]; got != "num" {
+		t.Fatalf("inner nested vt should export as num, got %#v", got)
+	}
+	if got := data["payloadType"]; got != "number" {
+		t.Fatalf("export mutated internal subflow payloadType: %#v", got)
+	}
+}
+
+// TestNodeREDPropertyScopeSelectorsAreNotValueTypes proves context and
+// property selectors keep Node-RED's msg spelling while genuine typed-input
+// type fields in the same rows still canonicalize. The vocabularies overlap
+// textually but are not interchangeable.
+func TestNodeREDPropertyScopeSelectorsAreNotValueTypes(t *testing.T) {
+	flowJSON := "[" +
+		"{\"id\":\"tab1\",\"type\":\"tab\",\"label\":\"Main\"}," +
+		"{\"id\":\"tpl\",\"type\":\"template\",\"z\":\"tab1\",\"field\":\"payload\",\"fieldType\":\"msg\",\"wires\":[[]]}," +
+		"{\"id\":\"chg\",\"type\":\"change\",\"z\":\"tab1\",\"rules\":[{\"t\":\"set\",\"p\":\"payload.x\",\"pt\":\"msg\",\"to\":\"2\",\"tot\":\"num\"}],\"wires\":[[]]}," +
+		"{\"id\":\"sw\",\"type\":\"switch\",\"z\":\"tab1\",\"property\":\"payload\",\"propertyType\":\"msg\",\"rules\":[{\"t\":\"eq\",\"v\":\"2\",\"vt\":\"num\"}],\"wires\":[[]]}," +
+		"{\"id\":\"sort\",\"type\":\"sort\",\"z\":\"tab1\",\"msgKeyType\":\"msg\",\"seqKeyType\":\"msg\",\"wires\":[[]]}," +
+		"{\"id\":\"join\",\"type\":\"join\",\"z\":\"tab1\",\"propertyType\":\"msg\",\"wires\":[[]]}" +
+		"]"
+	w, err := ImportNodeRED([]byte(flowJSON))
+	if err != nil {
+		t.Fatalf("import failed: %v", err)
+	}
+
+	templateNode := nodeByType(w, "template")
+	if templateNode == nil {
+		t.Fatal("template node missing")
+	}
+	if got := templateNode.GetData()["fieldType"]; got != "msg" {
+		t.Fatalf("template fieldType scope should stay msg, got %#v", got)
+	}
+
+	changeNode := nodeByType(w, "change")
+	if changeNode == nil {
+		t.Fatal("change node missing")
+	}
+	changeRules, _ := changeNode.GetData()["rules"].([]any)
+	changeRule, _ := changeRules[0].(map[string]any)
+	if got := changeRule["pt"]; got != "msg" {
+		t.Fatalf("change pt scope should stay msg, got %#v", got)
+	}
+	if got := changeRule["tot"]; got != "number" {
+		t.Fatalf("change tot should canonicalize to number, got %#v", got)
+	}
+
+	switchNode := nodeByType(w, "switch")
+	if switchNode == nil {
+		t.Fatal("switch node missing")
+	}
+	if got := switchNode.GetData()["propertyType"]; got != "msg" {
+		t.Fatalf("switch propertyType scope should stay msg, got %#v", got)
+	}
+	switchRules, _ := switchNode.GetData()["rules"].([]any)
+	switchRule, _ := switchRules[0].(map[string]any)
+	if got := switchRule["vt"]; got != "number" {
+		t.Fatalf("switch vt should canonicalize to number, got %#v", got)
+	}
+
+	sortNode := nodeByType(w, "sort")
+	if sortNode == nil {
+		t.Fatal("sort node missing")
+	}
+	if got := sortNode.GetData()["msgKeyType"]; got != "msg" {
+		t.Fatalf("sort msgKeyType scope should stay msg, got %#v", got)
+	}
+	if got := sortNode.GetData()["seqKeyType"]; got != "msg" {
+		t.Fatalf("sort seqKeyType scope should stay msg, got %#v", got)
+	}
+
+	joinNode := nodeByType(w, "join")
+	if joinNode == nil {
+		t.Fatal("join node missing")
+	}
+	if got := joinNode.GetData()["propertyType"]; got != "msg" {
+		t.Fatalf("join propertyType scope should stay msg, got %#v", got)
+	}
+
+	raw, err := ExportNodeRED(w)
+	if err != nil {
+		t.Fatalf("export failed: %v", err)
+	}
+	var exported []map[string]any
+	if err := json.Unmarshal(raw, &exported); err != nil {
+		t.Fatalf("exported JSON invalid: %v", err)
+	}
+	byType := map[string]map[string]any{}
+	for _, item := range exported {
+		byType[stringOf(item["type"])] = item
+	}
+	if got := byType["template"]["fieldType"]; got != "msg" {
+		t.Fatalf("template fieldType should export as msg, got %#v", got)
+	}
+	outChangeRules, _ := byType["change"]["rules"].([]any)
+	outChangeRule, _ := outChangeRules[0].(map[string]any)
+	if got := outChangeRule["pt"]; got != "msg" {
+		t.Fatalf("change pt should export as msg, got %#v", got)
+	}
+	if got := outChangeRule["tot"]; got != "num" {
+		t.Fatalf("change tot should export as num, got %#v", got)
+	}
+	if got := byType["switch"]["propertyType"]; got != "msg" {
+		t.Fatalf("switch propertyType should export as msg, got %#v", got)
+	}
+	outSwitchRules, _ := byType["switch"]["rules"].([]any)
+	outSwitchRule, _ := outSwitchRules[0].(map[string]any)
+	if got := outSwitchRule["vt"]; got != "num" {
+		t.Fatalf("switch vt should export as num, got %#v", got)
+	}
+	if got := byType["sort"]["msgKeyType"]; got != "msg" {
+		t.Fatalf("sort msgKeyType should export as msg, got %#v", got)
+	}
+	if got := byType["sort"]["seqKeyType"]; got != "msg" {
+		t.Fatalf("sort seqKeyType should export as msg, got %#v", got)
+	}
+	if got := byType["join"]["propertyType"]; got != "msg" {
+		t.Fatalf("join propertyType should export as msg, got %#v", got)
+	}
+}
+
+// TestNodeREDPropertyScopeMessageRepairsOnExport covers flow data written
+// while property scopes and typed-input values were conflated: the invalid
+// full-word message spelling must not leak into Node-RED JSON.
+func TestNodeREDPropertyScopeMessageRepairsOnExport(t *testing.T) {
+	flowJSON := "[" +
+		"{\"id\":\"tab1\",\"type\":\"tab\",\"label\":\"Main\"}," +
+		"{\"id\":\"tpl\",\"type\":\"template\",\"z\":\"tab1\",\"fieldType\":\"msg\",\"wires\":[[]]}," +
+		"{\"id\":\"chg\",\"type\":\"change\",\"z\":\"tab1\",\"rules\":[{\"t\":\"set\",\"p\":\"payload.x\",\"pt\":\"msg\",\"to\":\"2\",\"tot\":\"num\"}],\"wires\":[[]]}," +
+		"{\"id\":\"sw\",\"type\":\"switch\",\"z\":\"tab1\",\"propertyType\":\"msg\",\"rules\":[],\"wires\":[[]]}," +
+		"{\"id\":\"sort\",\"type\":\"sort\",\"z\":\"tab1\",\"seqKeyType\":\"msg\",\"wires\":[[]]}," +
+		"{\"id\":\"custom\",\"type\":\"custom\",\"z\":\"tab1\",\"fieldType\":\"msg\",\"wires\":[[]]}" +
+		"]"
+	w, err := ImportNodeRED([]byte(flowJSON))
+	if err != nil {
+		t.Fatalf("import failed: %v", err)
+	}
+	nodeByType(w, "template").GetData()["fieldType"] = "message"
+	changeRules, _ := nodeByType(w, "change").GetData()["rules"].([]any)
+	changeRule, _ := changeRules[0].(map[string]any)
+	changeRule["pt"] = "message"
+	nodeByType(w, "switch").GetData()["propertyType"] = "message"
+	nodeByType(w, "sort").GetData()["seqKeyType"] = "message"
+	nodeByType(w, "custom").GetData()["fieldType"] = "message"
+
+	raw, err := ExportNodeRED(w)
+	if err != nil {
+		t.Fatalf("export failed: %v", err)
+	}
+	var exported []map[string]any
+	if err := json.Unmarshal(raw, &exported); err != nil {
+		t.Fatalf("exported JSON invalid: %v", err)
+	}
+	byType := map[string]map[string]any{}
+	for _, item := range exported {
+		byType[stringOf(item["type"])] = item
+	}
+	if got := byType["template"]["fieldType"]; got != "msg" {
+		t.Fatalf("template fieldType should repair to msg, got %#v", got)
+	}
+	outChangeRules, _ := byType["change"]["rules"].([]any)
+	outChangeRule, _ := outChangeRules[0].(map[string]any)
+	if got := outChangeRule["pt"]; got != "msg" {
+		t.Fatalf("change pt should repair to msg, got %#v", got)
+	}
+	if got := byType["switch"]["propertyType"]; got != "msg" {
+		t.Fatalf("switch propertyType should repair to msg, got %#v", got)
+	}
+	if got := byType["sort"]["seqKeyType"]; got != "msg" {
+		t.Fatalf("sort seqKeyType should repair to msg, got %#v", got)
+	}
+	if got := byType["custom"]["fieldType"]; got != "message" {
+		t.Fatalf("custom fieldType is outside the known scope schema and must pass through, got %#v", got)
+	}
+}
