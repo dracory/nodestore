@@ -16,6 +16,16 @@ import (
 	"github.com/dracory/neat"
 )
 
+// ErrInboxPayloadNotSerializable marks inbox payload content that can
+// never be persisted — live goja function values, channels and other
+// runtime-only references a script legitimately attaches to a message
+// (Node-RED passes these freely in memory). Retrying the save is
+// pointless: the failure is a property of the data, not of the store.
+// Callers should degrade to in-memory delivery rather than drop the
+// message — durability is impossible for these payloads by nature.
+var ErrInboxPayloadNotSerializable = fmt.Errorf("inbox payload is not serializable")
+
+
 // This file implements the durable inbox persistence for noderun on
 // entitystore (task 2026_11_29_store_ownership_move: nodestore owns all
 // durable storage; noderun consumes the contracts). One inbox message is
@@ -92,14 +102,14 @@ func marshalRunInboxPayload(msg MessageInterface) (string, error) {
 		if msg.GetPayload() != nil {
 			payload, err := MarshalPayloadJSON(msg.GetPayload())
 			if err != nil {
-				return "", err
+				return "", fmt.Errorf("%w: %w", ErrInboxPayloadNotSerializable, err)
 			}
 			p.Payload = json.RawMessage(payload)
 		}
 		if len(msg.GetMetadata()) > 0 {
 			metadata, err := MarshalPayloadJSON(msg.GetMetadata())
 			if err != nil {
-				return "", err
+				return "", fmt.Errorf("%w: %w", ErrInboxPayloadNotSerializable, err)
 			}
 			p.Metadata = json.RawMessage(metadata)
 		}
