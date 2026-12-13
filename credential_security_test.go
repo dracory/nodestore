@@ -74,6 +74,43 @@ func TestCredentialCipherRoundTrip(t *testing.T) {
 	}
 }
 
+func TestApplyWorkflowCredentialsComponentCopies(t *testing.T) {
+	RegisterCredentialKeys("credtest", []string{"password"})
+	t.Cleanup(func() { RegisterCredentialKeys("credtest", nil) })
+
+	sentinelData := func(copied bool) map[string]any {
+		d := map[string]any{"password": CredentialSentinel}
+		if copied {
+			d[componentEnvKey] = map[string]any{}
+		}
+		return d
+	}
+	cases := []struct {
+		name   string
+		nodeID string
+		data   map[string]any
+		creds  map[string]map[string]string
+		want   string
+	}{
+		{"exact id", "n1", sentinelData(false), map[string]map[string]string{"n1": {"password": "own"}}, "own"},
+		{"component copy uses inner id", "inst/inner", sentinelData(true), map[string]map[string]string{"inner": {"password": "shared"}}, "shared"},
+		{"nested copy uses inner id", "outer/mid/inner", sentinelData(true), map[string]map[string]string{"inner": {"password": "shared"}}, "shared"},
+		{"own entry beats inner id", "inst/inner", sentinelData(true), map[string]map[string]string{"inst/inner": {"password": "own"}, "inner": {"password": "shared"}}, "own"},
+		{"top-level slash id does not borrow", "x/y", sentinelData(false), map[string]map[string]string{"y": {"password": "other"}}, ""},
+		{"copy without stored value drops sentinel", "inst/inner", sentinelData(true), nil, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := NewWorkflow("wf").SetNodes([]NodeInterface{NewNode(tc.nodeID, "credtest").SetData(tc.data)})
+			ApplyWorkflowCredentials(w, tc.creds)
+			got, _ := w.GetNodes()[0].GetData()["password"].(string)
+			if got != tc.want {
+				t.Fatalf("password = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestCredentialEncryptedAtRest(t *testing.T) {
 	cipher, err := NewAESCredentialCipher([]byte("0123456789abcdef0123456789abcdef"))
 	if err != nil {

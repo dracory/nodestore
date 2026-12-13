@@ -3,6 +3,7 @@ package nodestore
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 )
 
 // plaintextCredentialKey returns the first credential-typed config key
@@ -259,6 +260,23 @@ func DeepCloneWorkflow(w WorkflowInterface) WorkflowInterface {
 	return c
 }
 
+// credentialFor resolves the stored credential set for a node. Component
+// expansion namespaces inner-node copies as "<instanceID>/<innerID>" and
+// stamps them with componentEnvKey, while credentials are stored under
+// the bare inner id (shared by every instance of the definition, matching
+// Node-RED subflow credential semantics). Only such copies fall back to
+// the suffix after the last '/'; top-level nodes never borrow credentials.
+func credentialFor(creds map[string]map[string]string, n NodeInterface) map[string]string {
+	if c, ok := creds[n.GetID()]; ok {
+		return c
+	}
+	i := strings.LastIndex(n.GetID(), "/")
+	if _, copied := n.GetData()[componentEnvKey]; !copied || i < 0 {
+		return nil
+	}
+	return creds[n.GetID()[i+1:]]
+}
+
 // ApplyWorkflowCredentials merges stored credentials into node.Data so
 // a deploy hands executors the real values while storage keeps only
 // sentinel markers. Mutates the workflow in place — callers deploy a
@@ -270,7 +288,8 @@ func ApplyWorkflowCredentials(w WorkflowInterface, creds map[string]map[string]s
 		if data == nil {
 			continue
 		}
-		applyCredentialFields(n.GetType(), data, creds[n.GetID()])
+		stored := credentialFor(creds, n)
+		applyCredentialFields(n.GetType(), data, stored)
 		if n.GetType() == componentDefNodeType {
 			for _, m := range innerNodeData(data) {
 				id, _ := m["id"].(string)
