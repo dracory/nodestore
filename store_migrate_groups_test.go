@@ -3,6 +3,7 @@ package nodestore
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -106,5 +107,66 @@ func TestMigrateViewGroups(t *testing.T) {
 	// Idempotent.
 	if n, err := store.MigrateViewGroups(ctx); err != nil || n != 1 {
 		t.Fatalf("rerun: n=%d err=%v", n, err)
+	}
+}
+
+func TestMigrateViewGroupsNormalizesMySQLTimestampRoundTrip(t *testing.T) {
+	store := initTestStore(t)
+	ctx := context.Background()
+
+	wf := NewWorkflow("w").SetID("wf1")
+	wf.SetView(map[string]any{
+		"groups": []any{
+			map[string]any{"id": "g1", "name": "Inputs", "nodeIds": []any{}},
+		},
+	})
+	if err := store.WorkflowCreate(ctx, wf); err != nil {
+		t.Fatalf("workflow create: %v", err)
+	}
+
+	var entityType string
+	if err := store.GetDB().QueryRow(`SELECT entity_type FROM entity WHERE id = ?`, "g1").Scan(&entityType); err != nil {
+		t.Fatalf("seeded group row: %v", err)
+	}
+	if entityType != EntityTypeNodeGroup {
+		t.Fatalf("entity_type = %q, want %q", entityType, EntityTypeNodeGroup)
+	}
+	result, err := store.GetDB().Exec(
+		`UPDATE entity SET created_at = ?, updated_at = ? WHERE id = ?`,
+		"2026-12-13T10:12:03Z", "2026-12-13T10:12:04Z", "g1",
+	)
+	if err != nil {
+		t.Fatalf("seed RFC3339 timestamps: %v", err)
+	}
+	if affected, err := result.RowsAffected(); err != nil || affected != 1 {
+		t.Fatalf("seed RFC3339 timestamps affected=%d err=%v", affected, err)
+	}
+	entity, err := store.entityStore.EntityFindByID(ctx, "g1")
+	if err != nil {
+		t.Fatalf("find group entity: %v", err)
+	}
+	if entity == nil {
+		t.Fatal("group entity not found")
+	}
+	if entity.GetCreatedAt() != "2026-12-13 10:12:03" {
+		t.Fatalf("hydrated created_at = %q", entity.GetCreatedAt())
+	}
+	if entity.GetID() != "g1" {
+		t.Fatalf("hydrated id = %q", entity.GetID())
+	}
+	if n, err := store.MigrateViewGroups(ctx); err != nil || n != 1 {
+		t.Fatalf("migrate: n=%d err=%v", n, err)
+	}
+
+	var createdAt, updatedAt string
+	if err := store.GetDB().QueryRow(`SELECT CAST(created_at AS TEXT), CAST(updated_at AS TEXT) FROM entity WHERE id = ?`, "g1").
+		Scan(&createdAt, &updatedAt); err != nil {
+		t.Fatalf("read timestamps: %v", err)
+	}
+	if createdAt != "2026-12-13 10:12:03" {
+		t.Fatalf("created_at = %q, want canonical DATETIME", createdAt)
+	}
+	if strings.Contains(updatedAt, "T") {
+		t.Fatalf("updated_at = %q, want canonical DATETIME", updatedAt)
 	}
 }
