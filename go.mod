@@ -3,7 +3,7 @@ module github.com/dracory/nodestore
 go 1.27.0
 
 require (
-	github.com/dracory/entitystore v1.26.1
+	github.com/dracory/entitystore v1.27.1
 	github.com/dracory/neat v0.64.0
 	github.com/dromara/carbon/v2 v2.7.2
 	github.com/google/uuid v1.6.0
@@ -18,7 +18,7 @@ require (
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/samber/lo v1.53.0 // indirect
 	github.com/spf13/cast v1.10.0 // indirect
-	golang.org/x/exp v0.0.0-20261211212107-2c960c75c82f // indirect
+	golang.org/x/exp v0.0.0-20261214193729-c46b427933ef // indirect
 	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/text v0.45.0 // indirect
 	modernc.org/libc v1.83.2 // indirect
