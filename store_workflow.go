@@ -60,6 +60,7 @@ func (st *Store) WorkflowCreate(ctx context.Context, workflow WorkflowInterface)
 	if err := st.entityStore.AttributesSet(ctx, impl.entity.GetID(), attrs); err != nil {
 		return err
 	}
+	stampViewGroupMembership(impl, nodes)
 	if err := st.persistWorkflowChildren(ctx, impl.entity.GetID(), nodes, edges, nil, nil); err != nil {
 		return err
 	}
@@ -212,11 +213,28 @@ func (st *Store) WorkflowUpdate(ctx context.Context, workflow WorkflowInterface)
 	if err := st.entityAttributesReplace(ctx, impl.entity.GetID(), attrs, workflowManagedAttributes); err != nil {
 		return err
 	}
+	stampViewGroupMembership(impl, nodes)
 	if err := st.persistWorkflowChildren(ctx, impl.entity.GetID(), nodes, edges, existingNodes, existingEdges); err != nil {
 		return err
 	}
 	// P5: view.groups → node_group entities (see WorkflowCreate).
 	return st.syncWorkflowGroups(ctx, impl)
+}
+
+// stampViewGroupMembership resolves view["groups"] membership onto the
+// desired child nodes BEFORE the attribute diff runs. The wire format
+// carries group membership only in the view — without this stamp every
+// grouped node would diff as changed (group_id "" vs persisted id) and
+// be rewritten twice: once by persistWorkflowChildren, once by
+// syncWorkflowGroups' re-stamp.
+func stampViewGroupMembership(w *workflowImplementation, nodes []*nodeImplementation) {
+	memberOf := viewGroupMembership(w.view)
+	if memberOf == nil {
+		return
+	}
+	for _, n := range nodes {
+		n.SetGroupID(memberOf[n.GetID()])
+	}
 }
 
 // workflowChildren extracts the concrete implementations from a

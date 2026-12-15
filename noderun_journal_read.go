@@ -166,6 +166,16 @@ func journalEntityAttrs(ctx context.Context, st entitystore.StoreInterface, enti
 	return attrs, nil
 }
 
+// journalEntityAttrsFor returns an entity's attributes, preferring the
+// batch-prefetched temp keys EntityListByAttribute already loaded —
+// list paths must use this to avoid a per-entity attribute query.
+func journalEntityAttrsFor(ctx context.Context, st entitystore.StoreInterface, e entitystore.EntityInterface) (map[string]string, error) {
+	if attrs := e.GetTempKeys(); len(attrs) > 0 {
+		return attrs, nil
+	}
+	return journalEntityAttrs(ctx, st, e.ID())
+}
+
 // JournalInstance returns one traveller instance when it belongs to the
 // workflow. A missing or cross-workflow ID returns nil, nil.
 func (st *Store) JournalInstance(ctx context.Context, workflowID, instanceID string) (*JournalInstanceView, error) {
@@ -202,7 +212,7 @@ func (st *Store) JournalInstances(ctx context.Context, workflowID string) ([]Jou
 		return nil, err
 	}
 	for _, entity := range entities {
-		attrs, err := journalEntityAttrs(ctx, st.entityStore, entity.ID())
+		attrs, err := journalEntityAttrsFor(ctx, st.entityStore, entity)
 		if err != nil {
 			return nil, err
 		}
@@ -241,7 +251,7 @@ func (st *Store) JournalTimeline(ctx context.Context, workflowID, instanceID str
 		return nil, err
 	}
 	for _, entity := range entities {
-		attrs, err := journalEntityAttrs(ctx, st.entityStore, entity.ID())
+		attrs, err := journalEntityAttrsFor(ctx, st.entityStore, entity)
 		if err != nil {
 			return nil, err
 		}
@@ -287,7 +297,7 @@ func (st *Store) JournalLineage(ctx context.Context, workflowID, instanceID stri
 	parentIDs := map[string]bool{}
 	childIDs := map[string]bool{}
 	for _, entity := range entities {
-		attrs, err := journalEntityAttrs(ctx, st.entityStore, entity.ID())
+		attrs, err := journalEntityAttrsFor(ctx, st.entityStore, entity)
 		if err != nil {
 			return nil, err
 		}

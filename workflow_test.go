@@ -155,3 +155,64 @@ func TestWorkflowUpdateSkipsUnchangedChildren(t *testing.T) {
 		t.Fatal("added node missing or count wrong")
 	}
 }
+
+// TestWorkflowUpdateGroupedNodesNotRewritten proves view.groups
+// membership is resolved onto desired nodes before the attribute diff —
+// without it every grouped node diffs as changed (group_id "" vs the
+// persisted id) and gets rewritten on every save.
+func TestWorkflowUpdateGroupedNodesNotRewritten(t *testing.T) {
+	store := initTestStore(t)
+	ctx := context.Background()
+
+	workflow := NewWorkflow("Grouped")
+	workflow.SetView(map[string]any{
+		"groups": []any{
+			map[string]any{"id": "g1", "name": "Group 1", "nodeIds": []any{"n1", "n2"}},
+		},
+	})
+	workflow.AddNode(NewNode("n1", "inject").SetPosition(1, 2))
+	workflow.AddNode(NewNode("n2", "debug").SetPosition(3, 4))
+	if err := store.WorkflowCreate(ctx, workflow); err != nil {
+		t.Fatal("create:", err)
+	}
+
+	// Both nodes must carry group_id after the create-time sync.
+	created, err := store.WorkflowFindByID(ctx, workflow.GetID())
+	if err != nil {
+		t.Fatal("find:", err)
+	}
+	if got := created.FindNodeByID("n1").GetGroupID(); got != "g1" {
+		t.Fatalf("n1 group_id=%q, want g1", got)
+	}
+
+	backdated := "2000-01-01 00:00:00"
+	for _, id := range []string{"n1", "n2"} {
+		if _, err := store.GetDB().ExecContext(ctx,
+			"UPDATE entity SET updated_at = ? WHERE id = ?", backdated, id); err != nil {
+			t.Fatal("backdate:", err)
+		}
+	}
+
+	// Save with no node changes — the view groups round-trip through
+	// loadWorkflowGroups, and membership must still match.
+	if err := store.WorkflowUpdate(ctx, created); err != nil {
+		t.Fatal("update:", err)
+	}
+
+	reloaded, err := store.WorkflowFindByID(ctx, workflow.GetID())
+	if err != nil {
+		t.Fatal("reload:", err)
+	}
+	for _, id := range []string{"n1", "n2"} {
+		n := reloaded.FindNodeByID(id)
+		if n == nil {
+			t.Fatalf("%s missing", id)
+		}
+		if got := n.GetUpdatedAt().Format("2006-01-02 15:04:05"); got != backdated {
+			t.Fatalf("unchanged grouped node %s was rewritten: updated_at=%s", id, got)
+		}
+		if got := n.GetGroupID(); got != "g1" {
+			t.Fatalf("%s lost group membership: %q", id, got)
+		}
+	}
+}

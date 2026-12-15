@@ -302,7 +302,7 @@ func (s *EntityInboxStore) RunLocations(ctx context.Context, workflowID string) 
 			continue
 		}
 		for _, entity := range entities {
-			attrs, err := inboxEntityAttributes(s.store, ctx, entity.ID())
+			attrs, err := inboxEntityAttrs(s.store, ctx, entity)
 			if err != nil {
 				return nil, err
 			}

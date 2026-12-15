@@ -25,7 +25,6 @@ import (
 // message — durability is impossible for these payloads by nature.
 var ErrInboxPayloadNotSerializable = fmt.Errorf("inbox payload is not serializable")
 
-
 // This file implements the durable inbox persistence for noderun on
 // entitystore (task 2026_11_29_store_ownership_move: nodestore owns all
 // durable storage; noderun consumes the contracts). One inbox message is
@@ -488,6 +487,17 @@ func inboxEntityAttributes(st entitystore.StoreInterface, ctx context.Context, e
 	return out, nil
 }
 
+// inboxEntityAttrs returns an entity's attributes, preferring the
+// batch-prefetched temp keys EntityListByAttribute already loaded.
+// List paths must use this — a per-entity EntityAttributeList turns a
+// large durable set into an N+1 that can take minutes on remote MySQL.
+func inboxEntityAttrs(st entitystore.StoreInterface, ctx context.Context, e entitystore.EntityInterface) (map[string]string, error) {
+	if attrs := e.GetTempKeys(); len(attrs) > 0 {
+		return attrs, nil
+	}
+	return inboxEntityAttributes(st, ctx, e.ID())
+}
+
 // loadInbox lists claimable queue entities for the workflow, sorted by
 // sequence then entity id — the FIFO drain order. Traveller execution keeps
 // this deliberately mixed: legacy inbox entities drain while new saves arrive
@@ -501,7 +511,7 @@ func (s *EntityInboxStore) loadInbox(workflowID, runnerID string) ([]RunInboxIte
 	}
 	stagedRows := make([]inboxStagedEntity, 0, len(entities))
 	for _, e := range entities {
-		attrs, err := inboxEntityAttributes(s.store, ctx, e.ID())
+		attrs, err := inboxEntityAttrs(s.store, ctx, e)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read inbox entity attributes: %w", err)
 		}
@@ -526,7 +536,7 @@ func (s *EntityInboxStore) loadInbox(workflowID, runnerID string) ([]RunInboxIte
 			return nil, fmt.Errorf("failed to load traveller inbox: %w", err)
 		}
 		for _, e := range travellers {
-			attrs, err := inboxEntityAttributes(s.store, ctx, e.ID())
+			attrs, err := inboxEntityAttrs(s.store, ctx, e)
 			if err != nil {
 				return nil, fmt.Errorf("failed to read traveller entity attributes: %w", err)
 			}

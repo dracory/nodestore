@@ -12,6 +12,8 @@ github.com/dracory/entitystore v1.27.1 h1:xHysPkfSNZ/cASMlKdKmykw80oZy1StXuSQibC
 github.com/dracory/entitystore v1.27.1/go.mod h1:FcpYGfozCJ4dKm/ptWG0+NS09EhlEnZtLrWTemDgqF4=
 github.com/dracory/entitystore v1.27.3 h1:fQWvgAR7xMacA4N3P7EzPmzUlKwBww7y0dMxdfqhI5o=
 github.com/dracory/entitystore v1.27.3/go.mod h1:FcpYGfozCJ4dKm/ptWG0+NS09EhlEnZtLrWTemDgqF4=
+github.com/dracory/entitystore v1.27.4 h1:8z+WEicHpSZsERyJFcJ7ZLFNV5KJcyN/E5UGdFMjcXc=
+github.com/dracory/entitystore v1.27.4/go.mod h1:FcpYGfozCJ4dKm/ptWG0+NS09EhlEnZtLrWTemDgqF4=
 github.com/dracory/neat v0.63.2 h1:DoGe6SLWfDtL6ohIBRpkLHrRPOtAZLEBegi3a9RYRgE=
 github.com/dracory/neat v0.63.2/go.mod h1:UXvxqury++bQeOxCYrhn3aecITIrz5G+Q6H6s890mTk=
 github.com/dracory/neat v0.64.0 h1:3FFfFlOfNgd0PflrgM5/FqlpDytvXH6FLgz85OOCo0U=

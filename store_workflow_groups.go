@@ -64,6 +64,24 @@ func parseViewGroups(raw any) []viewGroupEntry {
 	return entries
 }
 
+// viewGroupMembership resolves view["groups"] into a nodeID → groupID
+// map — the same last-claim-wins rule syncWorkflowGroups applies when
+// re-stamping member nodes. Returns nil when the view carries no
+// "groups" key, meaning group state must be left untouched.
+func viewGroupMembership(view map[string]any) map[string]string {
+	raw, present := view["groups"]
+	if !present {
+		return nil
+	}
+	memberOf := map[string]string{}
+	for _, e := range parseViewGroups(raw) {
+		for _, nodeID := range e.nodeIDs {
+			memberOf[nodeID] = e.id
+		}
+	}
+	return memberOf
+}
+
 // loadWorkflowGroups overlays view["groups"] with the workflow's
 // node_group entities — the P5 read path. When the workflow has no
 // group entities the view is left untouched (legacy blob fallback for
