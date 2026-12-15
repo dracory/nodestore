@@ -3,6 +3,7 @@ package nodestore
 import (
 	"context"
 	"errors"
+	"maps"
 	"sort"
 
 	"github.com/dracory/entitystore"
@@ -195,11 +196,12 @@ func (st *Store) WorkflowUpdate(ctx context.Context, workflow WorkflowInterface)
 		return err
 	}
 
-	// Snapshot existing child IDs so removed children get deleted and
-	// unchanged ones get updated (create new / update changed / delete
-	// removed). entitystore has no multi-entity transaction; each child
-	// is persisted independently — same granularity the store offers.
-	existingNodes, existingEdges, err := st.workflowChildIDs(ctx, impl.entity.GetID())
+	// Snapshot existing children so removed ones get deleted and the
+	// diff decides which survivors actually need writes — unchanged
+	// children are skipped entirely instead of being rewritten on every
+	// save (a full-document update of a large workflow is thousands of
+	// queries on remote databases).
+	existingNodes, existingEdges, err := st.workflowChildrenByID(ctx, impl.entity.GetID())
 	if err != nil {
 		return err
 	}
@@ -240,68 +242,103 @@ func workflowChildren(w *workflowImplementation) ([]*nodeImplementation, []*edge
 	return nodes, edges, nil
 }
 
-// workflowChildIDs returns the IDs of the currently persisted node and
-// edge entities for a workflow.
-func (st *Store) workflowChildIDs(ctx context.Context, workflowID string) (map[string]bool, map[string]bool, error) {
-	nodeIDs := map[string]bool{}
+// workflowChildrenByID loads the currently persisted child
+// implementations for a workflow, keyed by entity ID. Attributes come
+// back prefetched (EntityListByAttribute batch-loads them), so the diff
+// in persistWorkflowChildren costs a handful of queries regardless of
+// workflow size.
+func (st *Store) workflowChildrenByID(ctx context.Context, workflowID string) (map[string]*nodeImplementation, map[string]*edgeImplementation, error) {
 	nodes, err := st.NodeList(ctx, NodeQuery().WithWorkflowID(workflowID))
 	if err != nil {
 		return nil, nil, err
 	}
+	nodeMap := make(map[string]*nodeImplementation, len(nodes))
 	for _, n := range nodes {
-		nodeIDs[n.GetID()] = true
+		impl, ok := n.(*nodeImplementation)
+		if !ok {
+			return nil, nil, errors.New("workflow children: unsupported NodeInterface implementation")
+		}
+		nodeMap[impl.GetID()] = impl
 	}
-	edgeIDs := map[string]bool{}
 	edges, err := st.EdgeList(ctx, EdgeQuery().WithWorkflowID(workflowID))
 	if err != nil {
 		return nil, nil, err
 	}
+	edgeMap := make(map[string]*edgeImplementation, len(edges))
 	for _, e := range edges {
-		edgeIDs[e.GetID()] = true
+		impl, ok := e.(*edgeImplementation)
+		if !ok {
+			return nil, nil, errors.New("workflow children: unsupported EdgeInterface implementation")
+		}
+		edgeMap[impl.GetID()] = impl
 	}
-	return nodeIDs, edgeIDs, nil
+	return nodeMap, edgeMap, nil
 }
 
-// persistWorkflowChildren creates new child entities, updates existing
-// ones and deletes children missing from the desired set (when the
-// existing ID sets are provided — nil means "create all", i.e. create).
+// nodeAttributesEqual reports whether two node implementations serialize
+// to identical managed attributes. attributes() is deterministic (encoding/json
+// sorts map keys), so equality here means the persisted row would not change.
+func nodeAttributesEqual(a, b *nodeImplementation) bool {
+	aa, err := a.attributes()
+	if err != nil {
+		return false
+	}
+	bb, err := b.attributes()
+	if err != nil {
+		return false
+	}
+	return maps.Equal(aa, bb)
+}
+
+// edgeAttributesEqual is the edge counterpart of nodeAttributesEqual.
+func edgeAttributesEqual(a, b *edgeImplementation) bool {
+	return maps.Equal(a.attributes(), b.attributes())
+}
+
+// persistWorkflowChildren creates new child entities, updates changed
+// existing ones and deletes children missing from the desired set.
+// Children whose serialized attributes match the persisted row are
+// skipped — no EntityUpdate, no attribute writes, updated_at untouched.
+// A nil existing map means "create all" (the create path).
 func (st *Store) persistWorkflowChildren(ctx context.Context, workflowID string,
 	nodes []*nodeImplementation, edges []*edgeImplementation,
-	existingNodeIDs, existingEdgeIDs map[string]bool) error {
+	existingNodes map[string]*nodeImplementation, existingEdges map[string]*edgeImplementation) error {
 
 	for _, node := range nodes {
 		node.SetWorkflowID(workflowID)
-		var err error
-		if existingNodeIDs != nil && existingNodeIDs[node.GetID()] {
-			err = st.NodeUpdate(ctx, node)
-			delete(existingNodeIDs, node.GetID())
-		} else {
-			err = st.NodeCreate(ctx, node)
-		}
-		if err != nil {
+		if existing, ok := existingNodes[node.GetID()]; ok {
+			delete(existingNodes, node.GetID())
+			if nodeAttributesEqual(node, existing) {
+				continue
+			}
+			if err := st.NodeUpdate(ctx, node); err != nil {
+				return err
+			}
+		} else if err := st.NodeCreate(ctx, node); err != nil {
 			return err
 		}
 	}
 	for _, edge := range edges {
 		edge.SetWorkflowID(workflowID)
-		var err error
-		if existingEdgeIDs != nil && existingEdgeIDs[edge.GetID()] {
-			err = st.EdgeUpdate(ctx, edge)
-			delete(existingEdgeIDs, edge.GetID())
-		} else {
-			err = st.EdgeCreate(ctx, edge)
-		}
-		if err != nil {
+		if existing, ok := existingEdges[edge.GetID()]; ok {
+			delete(existingEdges, edge.GetID())
+			if edgeAttributesEqual(edge, existing) {
+				continue
+			}
+			if err := st.EdgeUpdate(ctx, edge); err != nil {
+				return err
+			}
+		} else if err := st.EdgeCreate(ctx, edge); err != nil {
 			return err
 		}
 	}
 	// Anything left in the existing sets was removed from the workflow.
-	for id := range existingNodeIDs {
+	for id := range existingNodes {
 		if err := st.NodeDeleteByID(ctx, id); err != nil {
 			return err
 		}
 	}
-	for id := range existingEdgeIDs {
+	for id := range existingEdges {
 		if err := st.EdgeDeleteByID(ctx, id); err != nil {
 			return err
 		}

@@ -74,3 +74,84 @@ func TestWorkflowCreateFindUpdate(t *testing.T) {
 		t.Fatal("count mismatch")
 	}
 }
+
+// TestWorkflowUpdateSkipsUnchangedChildren proves the update path diffs
+// serialized child attributes: children identical to the persisted row
+// are not rewritten (updated_at preserved), changed/new/deleted children
+// still persist correctly.
+func TestWorkflowUpdateSkipsUnchangedChildren(t *testing.T) {
+	store := initTestStore(t)
+	ctx := context.Background()
+
+	workflow := NewWorkflow("Diff Save")
+	workflow.AddNode(NewNode("n1", "inject").SetPosition(1, 2).SetData(map[string]any{"a": "1"}))
+	workflow.AddNode(NewNode("n2", "debug").SetPosition(3, 4))
+	workflow.AddEdge(NewEdge("e1", "n1", "n2"))
+	if err := store.WorkflowCreate(ctx, workflow); err != nil {
+		t.Fatal("create:", err)
+	}
+
+	// Backdate the untouched child rows so a rewrite would be observable.
+	backdated := "2000-01-01 00:00:00"
+	for _, id := range []string{"n1", "e1"} {
+		if _, err := store.GetDB().ExecContext(ctx,
+			"UPDATE entity SET updated_at = ? WHERE id = ?", backdated, id); err != nil {
+			t.Fatal("backdate:", err)
+		}
+	}
+
+	found, err := store.WorkflowFindByID(ctx, workflow.GetID())
+	if err != nil {
+		t.Fatal("find:", err)
+	}
+	// Only n2 changes; n1 and e1 must round-trip byte-identical.
+	found.FindNodeByID("n2").SetPosition(30, 40)
+	if err := store.WorkflowUpdate(ctx, found); err != nil {
+		t.Fatal("update:", err)
+	}
+
+	reloaded, err := store.WorkflowFindByID(ctx, workflow.GetID())
+	if err != nil {
+		t.Fatal("reload:", err)
+	}
+	n1 := reloaded.FindNodeByID("n1")
+	if n1 == nil {
+		t.Fatal("n1 missing after update")
+	}
+	if got := n1.GetUpdatedAt().Format("2006-01-02 15:04:05"); got != backdated {
+		t.Fatalf("unchanged node was rewritten: updated_at=%s", got)
+	}
+	if got := reloaded.GetEdges()[0].GetUpdatedAt().Format("2006-01-02 15:04:05"); got != backdated {
+		t.Fatalf("unchanged edge was rewritten: updated_at=%s", got)
+	}
+	n2 := reloaded.FindNodeByID("n2")
+	if n2 == nil || n2.GetPositionX() != 30 {
+		t.Fatal("changed node was not persisted")
+	}
+	if got := n2.GetUpdatedAt().Format("2006-01-02 15:04:05"); got == backdated {
+		t.Fatal("changed node kept stale updated_at — update was skipped")
+	}
+
+	// Removal and addition still work through the same diff.
+	kept := make([]NodeInterface, 0, len(reloaded.GetNodes()))
+	for _, n := range reloaded.GetNodes() {
+		if n.GetID() != "n1" {
+			kept = append(kept, n)
+		}
+	}
+	reloaded.SetNodes(kept)
+	reloaded.AddNode(NewNode("n3", "inject"))
+	if err := store.WorkflowUpdate(ctx, reloaded); err != nil {
+		t.Fatal("second update:", err)
+	}
+	final, err := store.WorkflowFindByID(ctx, workflow.GetID())
+	if err != nil {
+		t.Fatal("final reload:", err)
+	}
+	if final.FindNodeByID("n1") != nil {
+		t.Fatal("removed node still present")
+	}
+	if final.FindNodeByID("n3") == nil || len(final.GetNodes()) != 2 {
+		t.Fatal("added node missing or count wrong")
+	}
+}
