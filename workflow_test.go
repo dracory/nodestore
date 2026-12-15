@@ -216,3 +216,84 @@ func TestWorkflowUpdateGroupedNodesNotRewritten(t *testing.T) {
 		}
 	}
 }
+
+// TestWorkflowUpdateDuplicateEdgeIDs proves repeated child ids collapse
+// before persistence. The editor derives edge ids from the canvas
+// connection tuple, so a duplicated connection produces the same id
+// twice; without dedupe the second copy hits a duplicate PRIMARY key.
+func TestWorkflowUpdateDuplicateEdgeIDs(t *testing.T) {
+	store := initTestStore(t)
+	ctx := context.Background()
+
+	workflow := NewWorkflow("Dup Edges")
+	workflow.AddNode(NewNode("n1", "inject"))
+	workflow.AddNode(NewNode("n2", "debug"))
+	workflow.AddEdge(NewEdge("e1", "n1", "n2"))
+	if err := store.WorkflowCreate(ctx, workflow); err != nil {
+		t.Fatal("create:", err)
+	}
+
+	// Over-length composite id — the editor's canvas-derived format —
+	// added twice, exactly as a duplicated connection would export.
+	composite := "edge-main-01a26ee3-4c25-7d31-980d-16d55fd03dfd-output_1-01a26ee3-4c25-7dd4-840f-da984cf5f6d9-input_1"
+	workflow.AddEdge(NewEdge(composite, "n1", "n2").SetSourceKey("output_1"))
+	workflow.AddEdge(NewEdge(composite, "n1", "n2").SetSourceKey("output_1"))
+	if err := store.WorkflowUpdate(ctx, workflow); err != nil {
+		t.Fatal("update with duplicate edge ids:", err)
+	}
+
+	reloaded, err := store.WorkflowFindByID(ctx, workflow.GetID())
+	if err != nil {
+		t.Fatal("reload:", err)
+	}
+	if len(reloaded.GetEdges()) != 2 {
+		t.Fatalf("edges=%d, want 2 (e1 + one deduped composite)", len(reloaded.GetEdges()))
+	}
+}
+
+// TestWorkflowUpdateAdoptsOrphanedChildren proves children whose entity
+// row exists but lost its attributes (an interrupted earlier save
+// commits EntityCreate before AttributesSet) are adopted through the
+// update path instead of failing on a duplicate PRIMARY key.
+func TestWorkflowUpdateAdoptsOrphanedChildren(t *testing.T) {
+	store := initTestStore(t)
+	ctx := context.Background()
+
+	workflow := NewWorkflow("Orphans")
+	workflow.AddNode(NewNode("n1", "inject").SetPosition(1, 2))
+	workflow.AddNode(NewNode("n2", "debug").SetPosition(3, 4))
+	workflow.AddEdge(NewEdge("e1", "n1", "n2").SetSourceKey("out").SetTargetKey("in"))
+	if err := store.WorkflowCreate(ctx, workflow); err != nil {
+		t.Fatal("create:", err)
+	}
+
+	// Strip every attribute row — the rows remain in entity but are
+	// invisible to the workflow_id join, exactly like a save interrupted
+	// between EntityCreate and AttributesSet.
+	if _, err := store.GetDB().ExecContext(ctx, "DELETE FROM attribute"); err != nil {
+		t.Fatal("orphan attributes:", err)
+	}
+
+	// The in-memory document still carries all children (the editor
+	// always sends the full canvas); the update must re-attach them.
+	if err := store.WorkflowUpdate(ctx, workflow); err != nil {
+		t.Fatal("update with orphaned children:", err)
+	}
+
+	reloaded, err := store.WorkflowFindByID(ctx, workflow.GetID())
+	if err != nil {
+		t.Fatal("reload:", err)
+	}
+	if len(reloaded.GetNodes()) != 2 || len(reloaded.GetEdges()) != 1 {
+		t.Fatalf("children not restored: nodes=%d edges=%d",
+			len(reloaded.GetNodes()), len(reloaded.GetEdges()))
+	}
+	edge := reloaded.GetEdges()[0]
+	if edge.GetSource() != "n1" || edge.GetSourceKey() != "out" ||
+		edge.GetTarget() != "n2" || edge.GetTargetKey() != "in" {
+		t.Fatal("adopted edge attributes mismatch")
+	}
+	if n := reloaded.FindNodeByID("n1"); n == nil || n.GetPositionX() != 1 {
+		t.Fatal("adopted node attributes mismatch")
+	}
+}

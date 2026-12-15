@@ -322,6 +322,22 @@ func (st *Store) persistWorkflowChildren(ctx context.Context, workflowID string,
 	nodes []*nodeImplementation, edges []*edgeImplementation,
 	existingNodes map[string]*nodeImplementation, existingEdges map[string]*edgeImplementation) error {
 
+	// The editor derives edge ids from the canvas connection tuple, so a
+	// duplicated connection yields the same id twice — collapse repeats
+	// (last wins) before they can race the same PRIMARY key.
+	nodes = dedupeChildren(nodes)
+	edges = dedupeChildren(edges)
+
+	// Children absent from the workflow_id join may still have an entity
+	// row — an interrupted earlier save commits EntityCreate before
+	// AttributesSet, leaving an orphan invisible to the join. Resolve all
+	// missing ids in two queries so those rows route through update
+	// (re-attaching workflow_id) instead of a duplicate-key insert.
+	claims, err := st.childEntityClaims(ctx, workflowID, nodes, edges, existingNodes, existingEdges)
+	if err != nil {
+		return err
+	}
+
 	for _, node := range nodes {
 		node.SetWorkflowID(workflowID)
 		if existing, ok := existingNodes[node.GetID()]; ok {
@@ -329,6 +345,10 @@ func (st *Store) persistWorkflowChildren(ctx context.Context, workflowID string,
 			if nodeAttributesEqual(node, existing) {
 				continue
 			}
+			if err := st.NodeUpdate(ctx, node); err != nil {
+				return err
+			}
+		} else if claims[node.GetID()] == EntityTypeNode {
 			if err := st.NodeUpdate(ctx, node); err != nil {
 				return err
 			}
@@ -343,6 +363,10 @@ func (st *Store) persistWorkflowChildren(ctx context.Context, workflowID string,
 			if edgeAttributesEqual(edge, existing) {
 				continue
 			}
+			if err := st.EdgeUpdate(ctx, edge); err != nil {
+				return err
+			}
+		} else if claims[edge.GetID()] == EntityTypeEdge {
 			if err := st.EdgeUpdate(ctx, edge); err != nil {
 				return err
 			}
@@ -362,6 +386,98 @@ func (st *Store) persistWorkflowChildren(ctx context.Context, workflowID string,
 		}
 	}
 	return nil
+}
+
+// dedupeChildren collapses repeated child ids (last wins, order kept).
+// The editor derives edge ids from the canvas connection tuple, so a
+// duplicated connection produces the same id twice; without this both
+// copies would attempt INSERT and the second hits a duplicate PRIMARY
+// key. Children with no id yet pass through untouched.
+func dedupeChildren[T interface{ GetID() string }](items []T) []T {
+	positions := make(map[string]int, len(items))
+	out := make([]T, 0, len(items))
+	for _, item := range items {
+		id := item.GetID()
+		if id == "" {
+			out = append(out, item)
+			continue
+		}
+		if prev, ok := positions[id]; ok {
+			out[prev] = item
+			continue
+		}
+		positions[id] = len(out)
+		out = append(out, item)
+	}
+	return out
+}
+
+// childEntityClaims resolves desired children that are missing from the
+// workflow_id join but may still own an entity row. EntityCreate commits
+// before AttributesSet, so an interrupted save leaves an orphan row with
+// no workflow_id attribute — invisible to EdgeList/NodeList, yet its
+// PRIMARY key still blocks a fresh insert. One batched EntityList (ids +
+// prefetched attributes) covers all missing children.
+//
+// The returned map holds id → entity type for rows that are safe to
+// adopt (right type, unowned or already owned by this workflow). A row
+// owned by a different entity type or workflow is a genuine id
+// collision and fails loudly instead of surfacing as a duplicate-key
+// error mid-save.
+func (st *Store) childEntityClaims(ctx context.Context, workflowID string,
+	nodes []*nodeImplementation, edges []*edgeImplementation,
+	existingNodes map[string]*nodeImplementation, existingEdges map[string]*edgeImplementation) (map[string]string, error) {
+
+	wantType := make(map[string]string, len(nodes)+len(edges))
+	missing := make([]string, 0, len(nodes)+len(edges))
+	for _, n := range nodes {
+		id := n.GetID()
+		if id == "" {
+			continue
+		}
+		if _, ok := existingNodes[id]; ok {
+			continue
+		}
+		wantType[id] = EntityTypeNode
+		missing = append(missing, id)
+	}
+	for _, e := range edges {
+		id := e.GetID()
+		if id == "" {
+			continue
+		}
+		if _, ok := existingEdges[id]; ok {
+			continue
+		}
+		wantType[id] = EntityTypeEdge
+		missing = append(missing, id)
+	}
+	if len(missing) == 0 {
+		return nil, nil
+	}
+
+	entities, err := st.entityStore.EntityList(ctx, entitystore.EntityQuery().
+		WithIDs(missing).WithPrefetchAttributes())
+	if err != nil {
+		return nil, err
+	}
+	claims := make(map[string]string, len(entities))
+	for _, entity := range entities {
+		id := entity.GetID()
+		typ := wantType[id]
+		if typ == "" {
+			continue // not a desired child id (shouldn't happen)
+		}
+		if entity.GetType() != typ {
+			return nil, errors.New("workflow child " + id + ": id already used by " + entity.GetType() + " entity")
+		}
+		owner := entity.GetTempKeys()[ATTRIBUTE_WORKFLOW_ID]
+		if owner != "" && owner != workflowID {
+			return nil, errors.New("workflow child " + id + ": id already used by workflow " + owner)
+		}
+		claims[id] = typ
+	}
+	return claims, nil
 }
 
 // deleteWorkflowChildren removes all node/edge entities of a workflow.
