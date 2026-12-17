@@ -370,7 +370,7 @@ func (s *EntityInboxStore) listRunTimerRows(ctx context.Context, workflowID, nod
 	sortedRunTimerEntities(entities)
 	out := make([]*RunTimer, 0, len(entities))
 	for _, entity := range entities {
-		attrs, err := inboxEntityAttrs(s.store, ctx, entity)
+		attrs, err := inboxEntityAttrs(ctx, s.store, entity)
 		if err != nil {
 			return nil, err
 		}
@@ -437,7 +437,7 @@ func (s *EntityInboxStore) RunTimerViews(ctx context.Context, workflowID string)
 	}
 	sortedRunTimerEntities(entities)
 	for _, entity := range entities {
-		attrs, err := inboxEntityAttrs(s.store, ctx, entity)
+		attrs, err := inboxEntityAttrs(ctx, s.store, entity)
 		if err != nil {
 			return nil, err
 		}
@@ -562,7 +562,7 @@ func (s *EntityInboxStore) cancelRunTimersOn(st entitystore.StoreInterface, ctx 
 	}
 	count := 0
 	for _, entity := range entities {
-		attrs, err := inboxEntityAttrs(st, ctx, entity)
+		attrs, err := inboxEntityAttrs(ctx, st, entity)
 		if err != nil {
 			return count, err
 		}

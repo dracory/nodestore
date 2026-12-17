@@ -297,3 +297,41 @@ func TestWorkflowUpdateAdoptsOrphanedChildren(t *testing.T) {
 		t.Fatal("adopted node attributes mismatch")
 	}
 }
+
+// TestWorkflowUpdateRejectsForeignChildBeforeWrite proves ownership
+// conflicts on child ids are detected before the workflow row is
+// written. The store has no transactions, so a late failure would leave
+// the workflow renamed while its children stayed unsaved.
+func TestWorkflowUpdateRejectsForeignChildBeforeWrite(t *testing.T) {
+	store := initTestStore(t)
+	ctx := context.Background()
+
+	owner := NewWorkflow("Owner")
+	owner.AddNode(NewNode("shared", "inject"))
+	if err := store.WorkflowCreate(ctx, owner); err != nil {
+		t.Fatal("create owner:", err)
+	}
+
+	other := NewWorkflow("Other")
+	other.AddNode(NewNode("n2", "debug"))
+	if err := store.WorkflowCreate(ctx, other); err != nil {
+		t.Fatal("create other:", err)
+	}
+
+	other.SetName("Renamed")
+	other.AddNode(NewNode("shared", "inject"))
+	if err := store.WorkflowUpdate(ctx, other); err == nil {
+		t.Fatal("update with child id owned by another workflow: want error")
+	}
+
+	reloaded, err := store.WorkflowFindByID(ctx, other.GetID())
+	if err != nil {
+		t.Fatal("reload:", err)
+	}
+	if reloaded.GetName() != "Other" {
+		t.Fatalf("rejected update still wrote the workflow row: name=%q", reloaded.GetName())
+	}
+	if len(reloaded.GetNodes()) != 1 || reloaded.FindNodeByID("shared") != nil {
+		t.Fatalf("rejected update still wrote children: nodes=%d", len(reloaded.GetNodes()))
+	}
+}

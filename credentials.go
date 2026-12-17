@@ -266,6 +266,13 @@ func DeepCloneWorkflow(w WorkflowInterface) WorkflowInterface {
 // the bare inner id (shared by every instance of the definition, matching
 // Node-RED subflow credential semantics). Only such copies fall back to
 // the suffix after the last '/'; top-level nodes never borrow credentials.
+//
+// Known caveat: the bare inner id shares one keyspace with top-level
+// node ids inside the workflow's credential store (ExtractWorkflowCredentials
+// already keys inner nodes by bare id). If a top-level node's id equals a
+// definition's inner id, that copy receives the top-level node's stored
+// secret. Scope is limited to one workflow; the likelihood of such id
+// collisions has not been measured.
 func credentialFor(creds map[string]map[string]string, n NodeInterface) map[string]string {
 	if c, ok := creds[n.GetID()]; ok {
 		return c

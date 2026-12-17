@@ -3,6 +3,7 @@ package nodestore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"sort"
 
@@ -54,6 +55,10 @@ func (st *Store) WorkflowCreate(ctx context.Context, workflow WorkflowInterface)
 	if err != nil {
 		return err
 	}
+	nodes, edges, claims, err := st.prepareWorkflowChildren(ctx, impl.entity.GetID(), nodes, edges, nil, nil)
+	if err != nil {
+		return err
+	}
 	if err := st.entityStore.EntityCreate(ctx, impl.entity); err != nil {
 		return err
 	}
@@ -61,7 +66,7 @@ func (st *Store) WorkflowCreate(ctx context.Context, workflow WorkflowInterface)
 		return err
 	}
 	stampViewGroupMembership(impl, nodes)
-	if err := st.persistWorkflowChildren(ctx, impl.entity.GetID(), nodes, edges, nil, nil); err != nil {
+	if err := st.persistWorkflowChildren(ctx, impl.entity.GetID(), nodes, edges, nil, nil, claims); err != nil {
 		return err
 	}
 	// P5: view.groups → node_group entities (entities are the
@@ -206,6 +211,10 @@ func (st *Store) WorkflowUpdate(ctx context.Context, workflow WorkflowInterface)
 	if err != nil {
 		return err
 	}
+	nodes, edges, claims, err := st.prepareWorkflowChildren(ctx, impl.entity.GetID(), nodes, edges, existingNodes, existingEdges)
+	if err != nil {
+		return err
+	}
 
 	if err := st.entityStore.EntityUpdate(ctx, impl.entity); err != nil {
 		return err
@@ -214,7 +223,7 @@ func (st *Store) WorkflowUpdate(ctx context.Context, workflow WorkflowInterface)
 		return err
 	}
 	stampViewGroupMembership(impl, nodes)
-	if err := st.persistWorkflowChildren(ctx, impl.entity.GetID(), nodes, edges, existingNodes, existingEdges); err != nil {
+	if err := st.persistWorkflowChildren(ctx, impl.entity.GetID(), nodes, edges, existingNodes, existingEdges, claims); err != nil {
 		return err
 	}
 	// P5: view.groups → node_group entities (see WorkflowCreate).
@@ -226,7 +235,9 @@ func (st *Store) WorkflowUpdate(ctx context.Context, workflow WorkflowInterface)
 // carries group membership only in the view — without this stamp every
 // grouped node would diff as changed (group_id "" vs persisted id) and
 // be rewritten twice: once by persistWorkflowChildren, once by
-// syncWorkflowGroups' re-stamp.
+// syncWorkflowGroups' re-stamp. Mutates the node implementations in
+// place — they are the caller's objects, so the stamped membership is
+// visible to the caller after save (matching what a reload would show).
 func stampViewGroupMembership(w *workflowImplementation, nodes []*nodeImplementation) {
 	memberOf := viewGroupMembership(w.view)
 	if memberOf == nil {
@@ -313,14 +324,14 @@ func edgeAttributesEqual(a, b *edgeImplementation) bool {
 	return maps.Equal(a.attributes(), b.attributes())
 }
 
-// persistWorkflowChildren creates new child entities, updates changed
-// existing ones and deletes children missing from the desired set.
-// Children whose serialized attributes match the persisted row are
-// skipped — no EntityUpdate, no attribute writes, updated_at untouched.
-// A nil existing map means "create all" (the create path).
-func (st *Store) persistWorkflowChildren(ctx context.Context, workflowID string,
+// prepareWorkflowChildren dedupes repeated child ids and resolves
+// orphan ownership claims BEFORE any row is written. The store has no
+// multi-entity transactions, so validation errors (a child id owned by
+// another workflow or entity type) must fire here — ahead of the
+// workflow row write — instead of surfacing mid-save.
+func (st *Store) prepareWorkflowChildren(ctx context.Context, workflowID string,
 	nodes []*nodeImplementation, edges []*edgeImplementation,
-	existingNodes map[string]*nodeImplementation, existingEdges map[string]*edgeImplementation) error {
+	existingNodes map[string]*nodeImplementation, existingEdges map[string]*edgeImplementation) ([]*nodeImplementation, []*edgeImplementation, map[string]string, error) {
 
 	// The editor derives edge ids from the canvas connection tuple, so a
 	// duplicated connection yields the same id twice — collapse repeats
@@ -335,8 +346,22 @@ func (st *Store) persistWorkflowChildren(ctx context.Context, workflowID string,
 	// (re-attaching workflow_id) instead of a duplicate-key insert.
 	claims, err := st.childEntityClaims(ctx, workflowID, nodes, edges, existingNodes, existingEdges)
 	if err != nil {
-		return err
+		return nil, nil, nil, err
 	}
+	return nodes, edges, claims, nil
+}
+
+// persistWorkflowChildren creates new child entities, updates changed
+// existing ones and deletes children missing from the desired set.
+// Children whose serialized attributes match the persisted row are
+// skipped — no EntityUpdate, no attribute writes, updated_at untouched.
+// A nil existing map means "create all" (the create path). Nodes and
+// edges must already be deduped and claims resolved — see
+// prepareWorkflowChildren.
+func (st *Store) persistWorkflowChildren(ctx context.Context, workflowID string,
+	nodes []*nodeImplementation, edges []*edgeImplementation,
+	existingNodes map[string]*nodeImplementation, existingEdges map[string]*edgeImplementation,
+	claims map[string]string) error {
 
 	for _, node := range nodes {
 		node.SetWorkflowID(workflowID)
@@ -469,11 +494,11 @@ func (st *Store) childEntityClaims(ctx context.Context, workflowID string,
 			continue // not a desired child id (shouldn't happen)
 		}
 		if entity.GetType() != typ {
-			return nil, errors.New("workflow child " + id + ": id already used by " + entity.GetType() + " entity")
+			return nil, fmt.Errorf("workflow child %s: id already used by %s entity", id, entity.GetType())
 		}
 		owner := entity.GetTempKeys()[ATTRIBUTE_WORKFLOW_ID]
 		if owner != "" && owner != workflowID {
-			return nil, errors.New("workflow child " + id + ": id already used by workflow " + owner)
+			return nil, fmt.Errorf("workflow child %s: id already used by workflow %s", id, owner)
 		}
 		claims[id] = typ
 	}

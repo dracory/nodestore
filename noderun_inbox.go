@@ -21,8 +21,11 @@ import (
 // runtime-only references a script legitimately attaches to a message
 // (Node-RED passes these freely in memory). Retrying the save is
 // pointless: the failure is a property of the data, not of the store.
-// Callers should degrade to in-memory delivery rather than drop the
-// message — durability is impossible for these payloads by nature.
+// Inbox callers should degrade to in-memory delivery rather than drop
+// the message — durability is impossible for these payloads by nature.
+// Durability-only paths (run timers, coordination waiters) have no
+// in-memory fallback and surface this as a hard error: a timer that
+// cannot be persisted must not silently pretend to exist.
 var ErrInboxPayloadNotSerializable = fmt.Errorf("inbox payload is not serializable")
 
 // This file implements the durable inbox persistence for noderun on
@@ -491,7 +494,7 @@ func inboxEntityAttributes(st entitystore.StoreInterface, ctx context.Context, e
 // batch-prefetched temp keys EntityListByAttribute already loaded.
 // List paths must use this — a per-entity EntityAttributeList turns a
 // large durable set into an N+1 that can take minutes on remote MySQL.
-func inboxEntityAttrs(st entitystore.StoreInterface, ctx context.Context, e entitystore.EntityInterface) (map[string]string, error) {
+func inboxEntityAttrs(ctx context.Context, st entitystore.StoreInterface, e entitystore.EntityInterface) (map[string]string, error) {
 	if attrs := e.GetTempKeys(); len(attrs) > 0 {
 		return attrs, nil
 	}
@@ -511,7 +514,7 @@ func (s *EntityInboxStore) loadInbox(workflowID, runnerID string) ([]RunInboxIte
 	}
 	stagedRows := make([]inboxStagedEntity, 0, len(entities))
 	for _, e := range entities {
-		attrs, err := inboxEntityAttrs(s.store, ctx, e)
+		attrs, err := inboxEntityAttrs(ctx, s.store, e)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read inbox entity attributes: %w", err)
 		}
@@ -536,7 +539,7 @@ func (s *EntityInboxStore) loadInbox(workflowID, runnerID string) ([]RunInboxIte
 			return nil, fmt.Errorf("failed to load traveller inbox: %w", err)
 		}
 		for _, e := range travellers {
-			attrs, err := inboxEntityAttrs(s.store, ctx, e)
+			attrs, err := inboxEntityAttrs(ctx, s.store, e)
 			if err != nil {
 				return nil, fmt.Errorf("failed to read traveller entity attributes: %w", err)
 			}
