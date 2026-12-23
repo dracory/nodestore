@@ -77,6 +77,20 @@ type StoreInterface interface {
 	// credentials (save path, after extraction).
 	CredentialReplaceForWorkflow(ctx context.Context, workflowID string, creds map[string]map[string]string) error
 
+	// == Credential Maintenance (at-rest encryption hygiene) ==
+
+	// CredentialAuditPlaintext counts credential rows whose stored
+	// ATTRIBUTE_DATA is not cipher-sealed. Read-only; counts only.
+	CredentialAuditPlaintext(ctx context.Context) (int, error)
+	// CredentialResealPlaintext rewrites non-sealed credential rows
+	// through the store's cipher. Dry-run counts only when apply is
+	// false; apply requires a configured CredentialCipher.
+	CredentialResealPlaintext(ctx context.Context, apply bool) (*CredentialResealStats, error)
+	// CredentialRotateKeys re-seals rows not under the cipher's
+	// current key fingerprint. Dry-run counts only when apply is
+	// false; requires a cipher exposing KeyID().
+	CredentialRotateKeys(ctx context.Context, apply bool) (*CredentialRotateStats, error)
+
 	// == Deploy Record Methods ==
 
 	DeployRecordCount(ctx context.Context, query DeployRecordQueryInterface) (int64, error)
