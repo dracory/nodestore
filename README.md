@@ -44,6 +44,113 @@ wf := nodestore.NewWorkflow("my flow")
 err = store.WorkflowCreate(ctx, wf)
 ```
 
+## Credential encryption at rest
+
+Credential values (Node-RED-style secrets attached to nodes) are sealed
+before they are persisted and opened on read when a `CredentialCipher`
+is configured. The cipher contract is the analogue of Node-RED's
+`credentialSecret` in `flows_cred.json` — but enforced inside the
+store, so every read/write path is covered uniformly.
+
+Sealed format: `v1:<keyid>:<base64(nonce|ciphertext)>`
+
+- AES-256-GCM with a fresh random nonce per write; the nonce is
+  prepended to the ciphertext and the whole blob is base64-encoded.
+- `<keyid>` is a non-secret fingerprint of the key — the first 8 hex
+  characters of SHA-256(key). It identifies which key sealed a row
+  without revealing key material, and is safe to log.
+- Rows without the `v1:` prefix are legacy plaintext and pass through
+  `Decrypt` unchanged; the next write seals them.
+
+### Quick start
+
+```go
+// 32 bytes of key material — load from your secret manager or an
+// environment variable, never hardcode. Example placeholder only:
+key := make([]byte, 32) // e.g. hex/base64-decoded secret bytes
+
+cipher, err := nodestore.NewAESCredentialCipher(key)
+if err != nil {
+    return err
+}
+
+store, err := nodestore.NewStore(nodestore.NewStoreOptions{
+    EntityStore:      entityStore,
+    CredentialCipher: cipher,
+})
+```
+
+From then on `CredentialCreate`/`CredentialUpdate` seal at rest and all
+read paths (`CredentialFindByID`, `CredentialMapForWorkflow`, …) open
+transparently. When `CredentialCipher` is nil, values are stored as
+plaintext — acceptable for tests, wrong for real secrets.
+
+### Key rotation with a keyring
+
+`NewKeyringCredentialCipher` seals new writes under one current key
+while opening values sealed under any key in the ring — the read-side
+half of zero-downtime rotation:
+
+```go
+cipher, err := nodestore.NewKeyringCredentialCipher(
+    currentKey, // 32 bytes; seals all new writes
+    map[string][]byte{
+        // keyid -> retired key bytes, kept until every row is re-sealed
+        nodestore.CredentialKeyID(oldKey): oldKey,
+    },
+)
+```
+
+The current key is added to the ring automatically; a ring entry
+claiming the current keyid must carry the same key bytes.
+
+### Maintenance operations
+
+Three store methods manage at-rest hygiene. All are counts-only — no
+secret material is ever returned or logged — idempotent, and resumable
+(sealed rows are skipped, so re-running after an interruption only
+touches what remains). `apply=false` is a dry run: counts only, writes
+nothing.
+
+```go
+// Count rows still stored in plaintext (read-only, never needs a cipher).
+n, err := store.CredentialAuditPlaintext(ctx)
+
+// Seal plaintext rows through the configured cipher.
+// Apply requires a configured CredentialCipher; afterwards it re-scans
+// and returns ErrPlaintextCredentialsRemain if any row is left unsealed.
+stats, err := store.CredentialResealPlaintext(ctx, true) // false = dry run
+
+// Re-seal every row not carrying the current keyid under the current
+// key — the write-side half of rotation. Afterwards it re-scans and
+// returns ErrCredentialRotationIncomplete if rows remain under a
+// non-current key: keep the retired key in the keyring until the
+// count reaches zero.
+rstats, err := store.CredentialRotateKeys(ctx, true) // false = dry run
+```
+
+Both sentinel errors are returned together with populated stats, so a
+caller can report progress and retry.
+
+### Legacy compatibility
+
+- Plaintext rows (no `v1:` prefix) decrypt as pass-through plaintext
+  and are sealed on their next write; `CredentialResealPlaintext`
+  migrates them in bulk.
+- Legacy `v1:` rows written before keyids were embedded carry no
+  keyid. A keyring cipher opens them by trying each ring key, current
+  first; a single-key cipher opens them with its own key.
+- `ParseStoredCredentialKeyID` extracts the non-secret keyid from a raw
+  stored value for audit tooling without touching secret material.
+
+### Escrow warning
+
+There is no key recovery. If every key that can open a sealed row is
+lost, the credential values are unrecoverable — the ciphertext cannot
+be brute-forced in practice. Escrow key material in a proper secret
+manager, and during rotation keep retired keys until
+`CredentialRotateKeys` reports zero remaining rows.
+
 ## Ecosystem
 
 | Repo | Role |
