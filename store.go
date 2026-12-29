@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"sync"
@@ -147,6 +148,19 @@ type NewStoreOptions struct {
 	// credentials are stored as plaintext JSON (legacy behavior —
 	// prefer NewAESCredentialCipher for real secrets).
 	CredentialCipher CredentialCipher
+	// CredentialAutoReseal enables boot-time automatic reseal of
+	// legacy plaintext credential rows: when true AND CredentialCipher
+	// is configured, NewStore scans credential rows once and seals any
+	// row whose stored value lacks the sealed "v1:" prefix, using the
+	// same logic as CredentialResealPlaintext. The scan is idempotent
+	// — when zero plaintext rows exist its cost is one scan per store
+	// construction — and never logs secret values (counts only).
+	//
+	// Fail-closed: if the reseal fails partway NewStore returns an
+	// error and no store — a store that cannot seal plaintext must not
+	// silently serve unencrypted rows. When CredentialCipher is nil
+	// the option is a no-op (nothing can be sealed without a cipher).
+	CredentialAutoReseal bool
 }
 
 // NewStore creates a new node store on top of an entity store
@@ -155,12 +169,40 @@ func NewStore(opts NewStoreOptions) (*Store, error) {
 		return nil, errors.New("node store: EntityStore is required")
 	}
 
-	return &Store{
+	store := &Store{
 		entityStore:      opts.EntityStore,
 		credentialCipher: opts.CredentialCipher,
 		debugEnabled:     opts.DebugEnabled,
 		logger:           slog.New(slog.NewTextHandler(os.Stdout, nil)),
-	}, nil
+	}
+
+	if opts.CredentialAutoReseal && opts.CredentialCipher != nil {
+		if err := store.autoResealPlaintextCredentials(); err != nil {
+			return nil, err
+		}
+	}
+
+	return store, nil
+}
+
+// autoResealPlaintextCredentials performs the boot-time automatic
+// reseal enabled by NewStoreOptions.CredentialAutoReseal: one scan of
+// the credential rows, sealing any plaintext row inline through the
+// configured cipher. Counts only are logged — secret values never
+// leave the maintenance layer. A failure is fail-closed: NewStore
+// surfaces the error instead of returning a store that would serve
+// unsealed credentials. Runs on context.Background() because NewStore
+// is the construction boundary and accepts no caller context.
+func (st *Store) autoResealPlaintextCredentials() error {
+	stats, err := st.CredentialResealPlaintext(context.Background(), true)
+	if err != nil {
+		st.logger.Error("node store: credential auto-reseal failed — refusing to serve unsealed credentials",
+			"error", err.Error())
+		return fmt.Errorf("node store: credential auto-reseal failed: %w", err)
+	}
+	st.logger.Info("node store: credential auto-reseal scan complete",
+		"total", stats.Total, "plaintext", stats.Plaintext, "resealed", stats.Resealed)
+	return nil
 }
 
 // lockWorkflow serializes composite writes for one workflow so

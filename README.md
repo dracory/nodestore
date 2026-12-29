@@ -104,6 +104,30 @@ cipher, err := nodestore.NewKeyringCredentialCipher(
 The current key is added to the ring automatically; a ring entry
 claiming the current keyid must carry the same key bytes.
 
+### Boot-time automatic reseal
+
+`NewStoreOptions.CredentialAutoReseal` opts into boot-time automatic
+reseal: when true AND a `CredentialCipher` is configured, `NewStore`
+scans credential rows once at construction and seals any plaintext row
+inline — the same logic as `CredentialResealPlaintext` with
+`apply=true`. It is idempotent: when zero plaintext rows exist the cost
+is one scan per store construction. Counts only are logged at INFO
+level (never secret values).
+
+Fail-closed: if the reseal fails partway, `NewStore` returns the error
+and no store — a store that cannot seal plaintext must not silently
+serve unencrypted rows. When `CredentialCipher` is nil the option is a
+no-op (nothing can be sealed without a cipher). Key rotation is NOT
+automatic — `CredentialRotateKeys` stays a deliberate manual operation.
+
+```go
+store, err := nodestore.NewStore(nodestore.NewStoreOptions{
+    EntityStore:          entityStore,
+    CredentialCipher:     cipher,
+    CredentialAutoReseal: true, // seal legacy plaintext rows at boot
+})
+```
+
 ### Maintenance operations
 
 Three store methods manage at-rest hygiene. All are counts-only — no
