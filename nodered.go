@@ -139,6 +139,51 @@ func exportLinkCallData(obj map[string]any) {
 	delete(obj, "link")
 }
 
+// urlPathNodeTypes are engine node types whose canonical endpoint-path
+// field is "path" while Node-RED spells it "url" ("http in",
+// "websocket in"). importNodeConfig/exportNodeConfig translate between
+// the two spellings at the flow-file boundary so a stored document
+// carries exactly one of them — otherwise the legacy key survives
+// verbatim and can silently diverge from the field the editor writes.
+var urlPathNodeTypes = map[string]bool{
+	NodeTypeHTTPTrigger: true,
+	NodeTypeWebSocketIn: true,
+}
+
+// importNodeConfig applies the per-type Node-RED config translations
+// after the verbatim key copy. Translated-away legacy keys are removed
+// so stale spellings cannot resurface in later exports.
+func importNodeConfig(nodeType string, data map[string]any) {
+	switch {
+	case nodeType == NodeTypeLinkCall:
+		importLinkCallData(data)
+	case urlPathNodeTypes[nodeType]:
+		// Node-RED's "http in"/"websocket in" store the route in "url";
+		// the engine's canonical field is "path". An explicit path wins
+		// (matching the factory's url fallback precedence); the legacy
+		// key is then dropped either way.
+		if stringOf(data["path"]) == "" {
+			if u := stringOf(data["url"]); u != "" {
+				data["path"] = u
+			}
+		}
+		delete(data, "url")
+	}
+}
+
+// exportNodeConfig rewrites canonical engine config keys in data back
+// into Node-RED spellings. data is already a per-export copy, so it is
+// mutated in place before the object copy loop runs.
+func exportNodeConfig(nodeType string, data map[string]any) {
+	if !urlPathNodeTypes[nodeType] {
+		return
+	}
+	if p := stringOf(data["path"]); p != "" {
+		data["url"] = p
+	}
+	delete(data, "path")
+}
+
 // ImportNodeRED converts a Node-RED flow JSON array into a workflow.
 // Regular nodes keep their config keys verbatim in Data (engine node
 // configs use the Node-RED field names); tab membership becomes
@@ -415,9 +460,7 @@ func nodeREDToNode(obj map[string]any, flow string) (NodeInterface, []EdgeInterf
 		data[k] = v
 	}
 	translateNodeREDValueTypes(data, NodeREDValueTypeToCanonical)
-	if node.GetType() == NodeTypeLinkCall {
-		importLinkCallData(data)
-	}
+	importNodeConfig(node.GetType(), data)
 	if flow != "" {
 		data["childFlow"] = flow
 	}
@@ -459,9 +502,7 @@ func nodeREDNodeToInternal(obj map[string]any) (map[string]any, []any) {
 		data[k] = v
 	}
 	translateNodeREDValueTypes(data, NodeREDValueTypeToCanonical)
-	if inner["type"] == NodeTypeLinkCall {
-		importLinkCallData(data)
-	}
+	importNodeConfig(stringOf(inner["type"]), data)
 
 	var edges []any
 	for i, wires := range arrayOf(obj["wires"]) {
@@ -606,6 +647,7 @@ func ExportNodeRED(w WorkflowInterface) ([]byte, error) {
 	emitNode := func(obj map[string]any, n NodeInterface, z string) {
 		data := deepCopyNodeData(n.GetData())
 		translateNodeREDValueTypesForExport(data, n.GetType())
+		exportNodeConfig(n.GetType(), data)
 		for k, v := range data {
 			// Credential fields never leave the server (Node-RED strips
 			// them from exported flows); sentinel markers go too.
@@ -664,6 +706,7 @@ func ExportNodeRED(w WorkflowInterface) ([]byte, error) {
 				obj := map[string]any{}
 				data := deepCopyNodeData(inner.GetData())
 				translateNodeREDValueTypesForExport(data, inner.GetType())
+				exportNodeConfig(inner.GetType(), data)
 				for k, v := range data {
 					if k == componentEnvKey ||
 						IsCredentialKey(inner.GetType(), k) || IsCredentialSentinel(v) {

@@ -168,6 +168,76 @@ func TestNodeREDExportTypeMapping(t *testing.T) {
 	}
 }
 
+// TestNodeREDURLPathTranslation verifies the url<->path field mapping
+// for "http in"/"websocket in": import adopts Node-RED's "url" into the
+// canonical "path" (an explicit path wins) and drops the legacy key;
+// export writes "url" back and omits "path".
+func TestNodeREDURLPathTranslation(t *testing.T) {
+	flowJSON := `[
+		{"id":"tab1","type":"tab","label":"Main"},
+		{"id":"h1","type":"http in","z":"tab1","url":"/legacy","wires":[[]]},
+		{"id":"h2","type":"http in","z":"tab1","url":"/stale","path":"/explicit","wires":[[]]},
+		{"id":"w1","type":"websocket in","z":"tab1","url":"/ws-legacy","wires":[[]]}
+	]`
+
+	w, err := ImportNodeRED([]byte(flowJSON))
+	if err != nil {
+		t.Fatalf("import failed: %v", err)
+	}
+
+	var h1, h2, w1 NodeInterface
+	for _, n := range w.GetNodes() {
+		switch {
+		case n.GetType() == "httpTrigger" && stringOf(n.GetData()["path"]) == "/legacy":
+			h1 = n
+		case n.GetType() == "httpTrigger" && stringOf(n.GetData()["path"]) == "/explicit":
+			h2 = n
+		case n.GetType() == "websocketIn":
+			w1 = n
+		}
+	}
+	if h1 == nil || h2 == nil || w1 == nil {
+		t.Fatalf("imported nodes missing: h1=%v h2=%v w1=%v", h1 != nil, h2 != nil, w1 != nil)
+	}
+	for _, n := range []NodeInterface{h1, h2, w1} {
+		if _, still := n.GetData()["url"]; still {
+			t.Errorf("node %s data still carries legacy url key: %v", n.GetID(), n.GetData())
+		}
+	}
+	if stringOf(w1.GetData()["path"]) != "/ws-legacy" {
+		t.Errorf("websocketIn path = %v, want /ws-legacy", w1.GetData()["path"])
+	}
+
+	// Export writes the Node-RED "url" spelling and drops "path".
+	raw, err := ExportNodeRED(w)
+	if err != nil {
+		t.Fatalf("export failed: %v", err)
+	}
+	var items []map[string]any
+	if err := json.Unmarshal(raw, &items); err != nil {
+		t.Fatalf("export produced invalid JSON: %v", err)
+	}
+	byID := map[string]map[string]any{}
+	for _, it := range items {
+		byID[stringOf(it["id"])] = it
+	}
+	for _, n := range []NodeInterface{h1, h2, w1} {
+		obj := byID[n.GetID()]
+		if obj == nil {
+			t.Fatalf("exported node %s missing", n.GetID())
+		}
+		if _, still := obj["path"]; still {
+			t.Errorf("exported node %s still carries engine path key: %v", n.GetID(), obj)
+		}
+	}
+	if stringOf(byID[h1.GetID()]["url"]) != "/legacy" {
+		t.Errorf("h1 exported url = %v, want /legacy", byID[h1.GetID()]["url"])
+	}
+	if stringOf(byID[h2.GetID()]["url"]) != "/explicit" {
+		t.Errorf("h2 exported url = %v, want /explicit", byID[h2.GetID()]["url"])
+	}
+}
+
 // TestNodeREDMultiTabSwitch exercises a real-style multi-tab export:
 // node z -> module mapping and a 2-output switch whose wires[i]
 // become output_{i+1} fan-out edges.
