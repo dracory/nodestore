@@ -41,6 +41,8 @@ func (st *Store) WorkflowCreate(ctx context.Context, workflow WorkflowInterface)
 	if err := validateWorkflowCredentialSentinels(workflow); err != nil {
 		return err
 	}
+	unlock := st.lockWorkflow(workflow.GetID())
+	defer unlock()
 	impl, ok := workflow.(*workflowImplementation)
 	if !ok {
 		return errors.New("workflow create: unsupported implementation")
@@ -59,6 +61,22 @@ func (st *Store) WorkflowCreate(ctx context.Context, workflow WorkflowInterface)
 	if err != nil {
 		return err
 	}
+
+	// The workflow row, its attributes, and all child rows are one logical
+	// import. Keep them in one transaction so a large or invalid child write
+	// cannot leave a parent workflow with an incomplete graph.
+	return st.entityStore.Transaction(ctx, func(txEntityStore entitystore.StoreInterface) error {
+		txStore := &Store{
+			entityStore:      txEntityStore,
+			credentialCipher: st.credentialCipher,
+			debugEnabled:     st.debugEnabled,
+			logger:           st.logger,
+		}
+		return txStore.workflowCreateInTransaction(ctx, impl, attrs, nodes, edges, claims)
+	})
+}
+
+func (st *Store) workflowCreateInTransaction(ctx context.Context, impl *workflowImplementation, attrs map[string]string, nodes []*nodeImplementation, edges []*edgeImplementation, claims map[string]string) error {
 	if err := st.entityStore.EntityCreate(ctx, impl.entity); err != nil {
 		return err
 	}
@@ -325,10 +343,9 @@ func edgeAttributesEqual(a, b *edgeImplementation) bool {
 }
 
 // prepareWorkflowChildren dedupes repeated child ids and resolves
-// orphan ownership claims BEFORE any row is written. The store has no
-// multi-entity transactions, so validation errors (a child id owned by
-// another workflow or entity type) must fire here — ahead of the
-// workflow row write — instead of surfacing mid-save.
+// orphan ownership claims BEFORE any row is written. Validation errors
+// (a child id owned by another workflow or entity type) fire here — ahead
+// of the workflow row write — instead of surfacing mid-save.
 func (st *Store) prepareWorkflowChildren(ctx context.Context, workflowID string,
 	nodes []*nodeImplementation, edges []*edgeImplementation,
 	existingNodes map[string]*nodeImplementation, existingEdges map[string]*edgeImplementation) ([]*nodeImplementation, []*edgeImplementation, map[string]string, error) {

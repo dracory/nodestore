@@ -2,7 +2,10 @@ package nodestore
 
 import (
 	"context"
+	"errors"
 	"testing"
+
+	"github.com/dracory/entitystore"
 )
 
 func TestWorkflowCreateFindUpdate(t *testing.T) {
@@ -72,6 +75,58 @@ func TestWorkflowCreateFindUpdate(t *testing.T) {
 	count, err := store.WorkflowCount(ctx, WorkflowQuery().WithDeployed(false).WithPaused(false))
 	if err != nil || count != 1 {
 		t.Fatal("count mismatch")
+	}
+}
+
+type failNodeCreateEntityStore struct {
+	entitystore.StoreInterface
+	err error
+}
+
+func (s *failNodeCreateEntityStore) EntityCreate(ctx context.Context, entity entitystore.EntityInterface) error {
+	if entity.GetType() == EntityTypeNode {
+		return s.err
+	}
+	return s.StoreInterface.EntityCreate(ctx, entity)
+}
+
+func (s *failNodeCreateEntityStore) Transaction(ctx context.Context, txFunc func(entitystore.StoreInterface) error) error {
+	return s.StoreInterface.Transaction(ctx, func(txStore entitystore.StoreInterface) error {
+		return txFunc(&failNodeCreateEntityStore{StoreInterface: txStore, err: s.err})
+	})
+}
+
+// TestWorkflowCreateRollsBackFailedChildren proves an interrupted workflow
+// import cannot leave the parent workflow row behind without its graph.
+func TestWorkflowCreateRollsBackFailedChildren(t *testing.T) {
+	base := initTestStore(t)
+	injected := errors.New("injected child write failure")
+	entityStore := &failNodeCreateEntityStore{StoreInterface: base.GetEntityStore(), err: injected}
+	store, err := NewStore(NewStoreOptions{EntityStore: entityStore})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	workflow := NewWorkflow("atomic import")
+	workflow.AddNode(NewNode("n1", "inject"))
+	if err := store.WorkflowCreate(ctx, workflow); !errors.Is(err, injected) {
+		t.Fatalf("WorkflowCreate error = %v, want injected child failure", err)
+	}
+
+	found, err := store.WorkflowFindByID(ctx, workflow.GetID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if found != nil {
+		t.Fatal("failed workflow import left the parent workflow row behind")
+	}
+	node, err := store.NodeFindByID(ctx, "n1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if node != nil {
+		t.Fatal("failed workflow import left a child node row behind")
 	}
 }
 
