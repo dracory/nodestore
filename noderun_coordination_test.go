@@ -33,6 +33,7 @@ type busyOnceTxStore struct {
 	entitystore.StoreInterface
 	transactionCalls int
 	createFailed     bool
+	afterFailure     func()
 }
 
 func (s *busyOnceTxStore) Transaction(ctx context.Context, txFunc func(entitystore.StoreInterface) error) error {
@@ -50,6 +51,9 @@ type busyOnceEntityCreateStore struct {
 func (s busyOnceEntityCreateStore) EntityCreate(ctx context.Context, entity entitystore.EntityInterface) error {
 	if !s.owner.createFailed {
 		s.owner.createFailed = true
+		if s.owner.afterFailure != nil {
+			s.owner.afterFailure()
+		}
 		return errors.New("database is locked (5) (SQLITE_BUSY)")
 	}
 	return s.StoreInterface.EntityCreate(ctx, entity)
@@ -107,5 +111,29 @@ func TestParkWaiterRetriesTransientCreateLockFailure(t *testing.T) {
 	}
 	if !found || waiterID != waiter.ID {
 		t.Fatalf("waiter id attribute = %q found=%v, want %q", waiterID, found, waiter.ID)
+	}
+}
+
+func TestParkWaiterStopsRetryingWhenContextIsCanceled(t *testing.T) {
+	_, entityStore := initEntityInboxTestStore(t)
+	flaky := &busyOnceTxStore{StoreInterface: entityStore}
+	store := NewEntityCoordinationStore(flaky)
+	waiter := coordinationTestWaiter("waiter-canceled")
+	ctx, cancel := context.WithCancel(context.Background())
+	flaky.afterFailure = cancel
+
+	err := store.ParkWaiter(ctx, waiter)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("park waiter error = %v, want context.Canceled", err)
+	}
+	if flaky.transactionCalls != 1 {
+		t.Fatalf("transaction calls = %d, want 1", flaky.transactionCalls)
+	}
+	entity, err := entityStore.EntityFindByID(context.Background(), coordinationEntityID("wtr_", waiter.ID))
+	if err != nil {
+		t.Fatalf("find waiter entity: %v", err)
+	}
+	if entity != nil {
+		t.Fatal("canceled retry persisted a waiter")
 	}
 }

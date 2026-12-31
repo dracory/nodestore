@@ -752,6 +752,9 @@ func unmarshalCachedMetadataJSON(raw string) (map[string]interface{}, error) {
 func transactionWithBusyRetry(ctx context.Context, st entitystore.StoreInterface, operation func(entitystore.StoreInterface) error) error {
 	var lastErr error
 	for attempt := 0; attempt < 20; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		var callbackErr error
 		err := st.Transaction(ctx, func(txStore entitystore.StoreInterface) error {
 			callbackErr = operation(txStore)
@@ -764,7 +767,13 @@ func transactionWithBusyRetry(ctx context.Context, st entitystore.StoreInterface
 		if callbackErr == nil || !isCoordinationBusy(callbackErr) {
 			return err
 		}
-		time.Sleep(time.Duration((attempt+1)*5+(attempt*7)%13) * time.Millisecond)
+		timer := time.NewTimer(time.Duration((attempt+1)*5+(attempt*7)%13) * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 	}
 	return fmt.Errorf("transaction remained busy after retries: %w", lastErr)
 }
