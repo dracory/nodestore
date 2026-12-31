@@ -69,6 +69,38 @@ func TestWriteSetSaveAssignsIdentityBeforeCommit(t *testing.T) {
 	}
 }
 
+func TestWriteSetCommitRetriesTransientFlushLockFailure(t *testing.T) {
+	store, entityStore := initEntityInboxTestStore(t)
+	flaky := &busyOnceTxStore{StoreInterface: entityStore}
+	store.store = flaky
+
+	writeSet, err := store.BeginInboxWriteSet(context.Background())
+	if err != nil {
+		t.Fatalf("begin write-set: %v", err)
+	}
+	item := &RunInboxItem{
+		WorkflowID: "wf-writeset-retry",
+		NodeID:     "next",
+		Payload:    NewMessage().SetID("next-message").SetPayload("next"),
+	}
+	if err := writeSet.SaveInboxItem(item); err != nil {
+		t.Fatalf("buffer row: %v", err)
+	}
+	if err := writeSet.Commit(); err != nil {
+		t.Fatalf("commit write-set: %v", err)
+	}
+	if flaky.transactionCalls != 2 {
+		t.Fatalf("transaction calls = %d, want 2", flaky.transactionCalls)
+	}
+	rows, err := store.LoadInbox(item.WorkflowID)
+	if err != nil {
+		t.Fatalf("load rows: %v", err)
+	}
+	if len(rows) != 1 || rows[0].ID != item.ID {
+		t.Fatalf("rows after commit = %+v, want row id %q", rows, item.ID)
+	}
+}
+
 func TestClaimRejectsMissingStatusInsteadOfResurrectingRow(t *testing.T) {
 	store, entityStore := initEntityInboxTestStore(t)
 	workflowID := "wf-missing-status"

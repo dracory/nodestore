@@ -284,11 +284,8 @@ func (s *EntityCoordinationStore) ParkWaiter(ctx context.Context, waiter Coordin
 	entity := entitystore.NewEntity()
 	entity.SetID(entityID)
 	entity.SetType(coordinationWaiterEntityType)
-	if err := s.store.EntityCreate(ctx, entity); err != nil {
-		return fmt.Errorf("park coordination waiter: %w", err)
-	}
 	claim := waiterClaim{state: coordinationClaimPending, active: "0"}.String()
-	if err := s.store.AttributesSet(ctx, entityID, map[string]string{
+	attributes := map[string]string{
 		"waiter_id":    waiter.ID,
 		"signal_key":   waiter.SignalKey,
 		"workflow_id":  waiter.WorkflowID,
@@ -298,10 +295,16 @@ func (s *EntityCoordinationStore) ParkWaiter(ctx context.Context, waiter Coordin
 		"expires_at":   expires,
 		"created_at":   created.Format(coordinationTimeFormat),
 		"claim":        claim,
-	}); err != nil {
-		return fmt.Errorf("park coordination waiter attributes: %w", err)
 	}
-	return nil
+	return transactionWithBusyRetry(ctx, s.store, func(txStore entitystore.StoreInterface) error {
+		if err := txStore.EntityCreate(ctx, entity); err != nil {
+			return fmt.Errorf("park coordination waiter: %w", err)
+		}
+		if err := txStore.AttributesSet(ctx, entityID, attributes); err != nil {
+			return fmt.Errorf("park coordination waiter attributes: %w", err)
+		}
+		return nil
+	})
 }
 
 // PollWaiters claims expired waiters and releases waiters whose signal
@@ -740,6 +743,39 @@ func unmarshalCachedMetadataJSON(raw string) (map[string]interface{}, error) {
 		return nil, fmt.Errorf("cached coordination metadata is not a JSON object")
 	}
 	return metadata, nil
+}
+
+// transactionWithBusyRetry retries a transaction only when its callback
+// fails with a transient lock/serialization error. A commit error is not
+// retried: the transaction outcome is ambiguous at that point, and a retry
+// could duplicate externally visible writes.
+func transactionWithBusyRetry(ctx context.Context, st entitystore.StoreInterface, operation func(entitystore.StoreInterface) error) error {
+	var lastErr error
+	for attempt := 0; attempt < 20; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var callbackErr error
+		err := st.Transaction(ctx, func(txStore entitystore.StoreInterface) error {
+			callbackErr = operation(txStore)
+			return callbackErr
+		})
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if callbackErr == nil || !isCoordinationBusy(callbackErr) {
+			return err
+		}
+		timer := time.NewTimer(time.Duration((attempt+1)*5+(attempt*7)%13) * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return fmt.Errorf("transaction remained busy after retries: %w", lastErr)
 }
 
 func coordinationErrorText(err error) string {

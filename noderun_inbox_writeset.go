@@ -166,7 +166,11 @@ func (w *entityInboxWriteSet) RecordJournalSlice(slice *JournalSlice) error {
 }
 
 // Commit flushes every buffered op inside one entitystore transaction —
-// a mid-flush failure rolls the whole slice back together.
+// a mid-flush failure rolls the whole slice back together. Lock and
+// serialization failures inside the flush are retried: because the flush
+// rolls back before the error escapes, retrying cannot duplicate its rows.
+// Commit-time failures remain non-retryable because their outcome is
+// ambiguous.
 func (w *entityInboxWriteSet) Commit() error {
 	if err := w.ensureOpen(); err != nil {
 		return err
@@ -175,7 +179,7 @@ func (w *entityInboxWriteSet) Commit() error {
 	locked := w.store.lockSQLiteWrite()
 	defer w.store.unlockSQLiteWrite(locked)
 	ops := w.ops
-	return w.store.store.Transaction(context.Background(), func(st entitystore.StoreInterface) error {
+	return transactionWithBusyRetry(context.Background(), w.store.store, func(st entitystore.StoreInterface) error {
 		for _, op := range ops {
 			if err := op(context.Background(), st); err != nil {
 				return err
