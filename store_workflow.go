@@ -2,13 +2,14 @@ package nodestore
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"maps"
 	"sort"
+	"uuid"
 
 	"github.com/dracory/entitystore"
-	"github.com/google/uuid"
 )
 
 func (st *Store) WorkflowCount(ctx context.Context, query WorkflowQueryInterface) (int64, error) {
@@ -472,7 +473,12 @@ func dedupeChildren[T interface{ GetID() string }](items []T) []T {
 }
 
 func workflowOwnershipAttributeID(entityID string) string {
-	return uuid.NewSHA1(uuid.NameSpaceOID, []byte(entityID+"\x00"+ATTRIBUTE_WORKFLOW_ID)).String()
+	sum := sha256.Sum256([]byte("nodestore-workflow-ownership\x00" + entityID + "\x00" + ATTRIBUTE_WORKFLOW_ID))
+	var raw uuid.UUID
+	copy(raw[:], sum[:16])
+	raw[6] = (raw[6] & 0x0f) | 0x80
+	raw[8] = (raw[8] & 0x3f) | 0x80
+	return raw.String()
 }
 
 // claimWorkflowChildren atomically attaches pre-existing child rows to the
