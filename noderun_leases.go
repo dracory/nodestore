@@ -282,32 +282,63 @@ func (s *EntityLeaseStore) ClaimLease(workflowID, runnerID string, ttl time.Dura
 // RenewLease extends the lease expiry. ok=false means the lease was
 // lost (expired and claimed by another runner, or released).
 func (s *EntityLeaseStore) RenewLease(workflowID, runnerID string, ttl time.Duration) (bool, error) {
+	renewed, _, err := s.RenewLeaseWithValidity(workflowID, runnerID, ttl)
+	return renewed, err
+}
+
+// RenewLeaseWithValidity extends the lease expiry and reports how long the
+// renewed lease remained valid when the database confirmed the write. The
+// compare-and-swap alone cannot provide that bound: the write may complete
+// after the deadline calculated before it began. Callers that are about to
+// activate work can require enough remaining validity for their first
+// heartbeat instead of treating a stale successful write as safe ownership.
+func (s *EntityLeaseStore) RenewLeaseWithValidity(workflowID, runnerID string, ttl time.Duration) (bool, time.Duration, error) {
 	ctx := context.Background()
 	now, err := readDatabaseClock(s.sqlDB, s.clockProbe)
 	if err != nil {
-		return false, fmt.Errorf("failed to read database clock for lease renewal: %w", err)
+		return false, 0, fmt.Errorf("failed to read database clock for lease renewal: %w", err)
 	}
 	currentRunner, currentExpiry, _, found, err := s.leaseClaimState(ctx, workflowID)
 	if err != nil {
-		return false, fmt.Errorf("failed to read lease for renewal: %w", err)
+		return false, 0, fmt.Errorf("failed to read lease for renewal: %w", err)
 	}
 	if !found || currentRunner != runnerID {
-		return false, nil
+		return false, 0, nil
 	}
 	newExpiry := leaseExpiryAt(now, ttl)
-	if currentExpiry == newExpiry {
-		return true, nil
+	if currentExpiry != newExpiry {
+		storageID, err := s.leaseStorageID(ctx, workflowID)
+		if err != nil {
+			return false, 0, fmt.Errorf("failed to read lease entity: %w", err)
+		}
+		swapped, err := s.store.AttributeCompareAndSwap(ctx, storageID, leaseAttrClaim,
+			leaseClaimValue(currentRunner, currentExpiry), leaseClaimValue(runnerID, newExpiry))
+		if err != nil {
+			return false, 0, fmt.Errorf("failed to renew lease: %w", err)
+		}
+		if !swapped {
+			return false, 0, nil
+		}
 	}
-	storageID, err := s.leaseStorageID(ctx, workflowID)
+
+	completedAt, err := readDatabaseClock(s.sqlDB, s.clockProbe)
 	if err != nil {
-		return false, fmt.Errorf("failed to read lease entity: %w", err)
+		return false, 0, fmt.Errorf("failed to confirm database clock after lease renewal: %w", err)
 	}
-	swapped, err := s.store.AttributeCompareAndSwap(ctx, storageID, leaseAttrClaim,
-		leaseClaimValue(currentRunner, currentExpiry), leaseClaimValue(runnerID, newExpiry))
-	if err != nil {
-		return false, fmt.Errorf("failed to renew lease: %w", err)
+	expiresAt, ok := parsePortableSQLTime(newExpiry)
+	if !ok {
+		return false, 0, nil
 	}
-	return swapped, nil
+	// Some backends (notably SQLite and MySQL's default CURRENT_TIMESTAMP)
+	// expose only whole-second precision. completedAt may therefore be the
+	// start of the current second, while the write actually confirmed almost
+	// one second later. Use the end of that resolution window as the
+	// conservative confirmation time rather than overstating the lifetime.
+	validFor := expiresAt.Sub(completedAt.Add(time.Second))
+	if validFor <= 0 {
+		return false, 0, nil
+	}
+	return true, validFor, nil
 }
 
 // ReleaseLease drops the lease if (and only if) runnerID owns it.

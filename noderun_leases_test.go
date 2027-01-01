@@ -50,6 +50,97 @@ func TestEntityLeaseStoreCoexistsWithWorkflowEntity(t *testing.T) {
 	}
 }
 
+// TestEntityLeaseStoreRenewLeaseWithValidity proves callers receive the
+// post-write validity bound needed before activating leased work.
+func TestEntityLeaseStoreRenewLeaseWithValidity(t *testing.T) {
+	store := initTestStore(t)
+	workflowID := uuid.NewV7().String()
+	leases := NewEntityLeaseStore(store.GetEntityStore(), store.GetDB())
+	held, _, err := leases.ClaimLease(workflowID, "runner-1", time.Minute)
+	if err != nil || !held {
+		t.Fatalf("claim lease: held=%v err=%v", held, err)
+	}
+
+	renewed, validFor, err := leases.RenewLeaseWithValidity(workflowID, "runner-1", time.Minute)
+	if err != nil {
+		t.Fatalf("renew lease: %v", err)
+	}
+	if !renewed || validFor <= 50*time.Second || validFor > time.Minute {
+		t.Fatalf("unexpected renewal validity: renewed=%v validFor=%v", renewed, validFor)
+	}
+}
+
+// TestEntityLeaseStoreRenewLeaseRejectsExpiredWrite reproduces a renewal
+// write that only completes after its calculated deadline. The write may
+// still win its compare-and-swap, but it is not safe activation ownership and
+// must not be reported as a successful renewal.
+func TestEntityLeaseStoreRenewLeaseRejectsExpiredWrite(t *testing.T) {
+	store := initTestStore(t)
+	workflowID := uuid.NewV7().String()
+	leases := NewEntityLeaseStore(store.GetEntityStore(), store.GetDB())
+	held, _, err := leases.ClaimLease(workflowID, "runner-1", time.Minute)
+	if err != nil || !held {
+		t.Fatalf("claim lease: held=%v err=%v", held, err)
+	}
+
+	base := time.Now().UTC().Truncate(time.Second)
+	clockValues := []time.Time{base, base.Add(2 * time.Minute)}
+	leases.clockProbe = func() (time.Time, error) {
+		if len(clockValues) == 0 {
+			return base.Add(2 * time.Minute), nil
+		}
+		value := clockValues[0]
+		clockValues = clockValues[1:]
+		return value, nil
+	}
+
+	renewed, validFor, err := leases.RenewLeaseWithValidity(workflowID, "runner-1", time.Minute)
+	if err != nil {
+		t.Fatalf("renew lease: %v", err)
+	}
+	if renewed || validFor != 0 {
+		t.Fatalf("expired renewal write was accepted: renewed=%v validFor=%v", renewed, validFor)
+	}
+}
+
+// TestEntityLeaseStoreRenewLeaseValidityAccountsForClockResolution proves the
+// returned lifetime does not treat a whole-second database timestamp as an
+// exact confirmation time near a second boundary.
+func TestEntityLeaseStoreRenewLeaseValidityAccountsForClockResolution(t *testing.T) {
+	store := initTestStore(t)
+	workflowID := uuid.NewV7().String()
+	leases := NewEntityLeaseStore(store.GetEntityStore(), store.GetDB())
+	held, _, err := leases.ClaimLease(workflowID, "runner-1", time.Minute)
+	if err != nil || !held {
+		t.Fatalf("claim lease: held=%v err=%v", held, err)
+	}
+
+	base := time.Now().UTC().Truncate(time.Second)
+	clockValues := []time.Time{base, base.Add(2 * time.Second)}
+	leases.clockProbe = func() (time.Time, error) {
+		if len(clockValues) == 0 {
+			return base.Add(2 * time.Second), nil
+		}
+		value := clockValues[0]
+		clockValues = clockValues[1:]
+		return value, nil
+	}
+
+	renewed, validFor, err := leases.RenewLeaseWithValidity(workflowID, "runner-1", 10*time.Second)
+	if err != nil {
+		t.Fatalf("renew lease: %v", err)
+	}
+	if !renewed {
+		t.Fatal("renewal should remain valid before its conservative deadline")
+	}
+	// The lease expires seven nominal seconds after the whole-second probe,
+	// but that probe may represent any instant within its second. Only six
+	// seconds can be guaranteed.
+	if validFor != 7*time.Second {
+		t.Fatalf("validFor = %v, want conservative 7s", validFor)
+	}
+}
+
 // TestLeaseEntityIDIsUUIDv7 guards the entitystore 40-char ID limit: lease
 // entity IDs must stay UUIDv7-compatible even though they are derived from a
 // workflow ID rather than freshly generated.
