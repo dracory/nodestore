@@ -104,6 +104,26 @@ cipher, err := nodestore.NewKeyringCredentialCipher(
 The current key is added to the ring automatically; a ring entry
 claiming the current keyid must carry the same key bytes.
 
+`ParseCredentialKeyring` parses the canonical JSON keyring form for
+configuration systems. It maps each retired keyid to either a passphrase
+or an explicitly tagged raw key. Unprefixed values remain passphrases;
+use `passphrase:` explicitly when the passphrase itself begins with one
+of the raw-key tags.
+
+```json
+{
+  "a1b2c3d4": "old-passphrase",
+  "e5f60708": "hex:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "10203040": "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+  "50607080": "raw:exactly-32-bytes-here............"
+}
+```
+
+The tagged forms are `hex:` (64 hex characters), `base64:` (one 32-byte
+value), and `raw:` (exactly 32 bytes). Parsing validates that each keyid
+matches the decoded or derived key and fails before any decryption is
+attempted when it does not.
+
 ### Boot-time automatic reseal
 
 `NewStoreOptions.CredentialAutoReseal` opts into boot-time automatic
