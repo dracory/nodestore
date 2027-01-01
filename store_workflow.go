@@ -2,10 +2,12 @@ package nodestore
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"maps"
 	"sort"
+	"uuid"
 
 	"github.com/dracory/entitystore"
 )
@@ -470,6 +472,15 @@ func dedupeChildren[T interface{ GetID() string }](items []T) []T {
 	return out
 }
 
+func workflowOwnershipAttributeID(entityID string) string {
+	sum := sha256.Sum256([]byte("nodestore-workflow-ownership\x00" + entityID + "\x00" + ATTRIBUTE_WORKFLOW_ID))
+	var raw uuid.UUID
+	copy(raw[:], sum[:16])
+	raw[6] = (raw[6] & 0x0f) | 0x80
+	raw[8] = (raw[8] & 0x3f) | 0x80
+	return raw.String()
+}
+
 // claimWorkflowChildren atomically attaches pre-existing child rows to the
 // workflow before they are updated. childEntityClaims only observes ownership;
 // this write is the actual claim. A missing workflow_id row is inserted under
@@ -498,6 +509,11 @@ func (st *Store) claimWorkflowChildren(ctx context.Context, workflowID string, c
 				SetEntityID(id).
 				SetKey(ATTRIBUTE_WORKFLOW_ID).
 				SetValue(workflowID)
+			// Older attribute tables can lack the composite
+			// (entity_id, attribute_key) unique index. The deterministic
+			// primary key still makes concurrent first-time ownership
+			// inserts conflict with each other on those tables.
+			attr.SetID(workflowOwnershipAttributeID(id))
 			if err := st.entityStore.AttributeCreate(ctx, attr); err != nil {
 				return fmt.Errorf("workflow child %s: claim ownership: %w", id, err)
 			}
