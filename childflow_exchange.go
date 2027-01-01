@@ -240,8 +240,9 @@ func flowEntity(w WorkflowInterface, ref string) map[string]any {
 // linkCall "link", mqtt "broker" (address values that are not node
 // ids pass through unchanged), tcp/mqtt "tls" (tlsConfig refs) and
 // websocket in/out "server"/"client" (websocketListener /
-// websocketClient config refs).
-var nodeRefKeys = []string{"links", "nodes", "link", "broker", "tls", "server", "client"}
+// websocketClient config refs), and legacy mysql "mydb"
+// (MySQLdatabase config refs).
+var nodeRefKeys = []string{"links", "nodes", "link", "broker", "tls", "server", "client", "mydb"}
 
 // collectIDRefs extracts the node ids a node's Data references through
 // nodeRefKeys (ids may be a string, a comma-separated string, or an
