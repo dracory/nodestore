@@ -326,10 +326,19 @@ func (s *EntityLeaseStore) RenewLeaseWithValidity(workflowID, runnerID string, t
 		return false, 0, fmt.Errorf("failed to confirm database clock after lease renewal: %w", err)
 	}
 	expiresAt, ok := parsePortableSQLTime(newExpiry)
-	if !ok || !expiresAt.After(completedAt) {
+	if !ok {
 		return false, 0, nil
 	}
-	return true, expiresAt.Sub(completedAt), nil
+	// Some backends (notably SQLite and MySQL's default CURRENT_TIMESTAMP)
+	// expose only whole-second precision. completedAt may therefore be the
+	// start of the current second, while the write actually confirmed almost
+	// one second later. Use the end of that resolution window as the
+	// conservative confirmation time rather than overstating the lifetime.
+	validFor := expiresAt.Sub(completedAt.Add(time.Second))
+	if validFor <= 0 {
+		return false, 0, nil
+	}
+	return true, validFor, nil
 }
 
 // ReleaseLease drops the lease if (and only if) runnerID owns it.
