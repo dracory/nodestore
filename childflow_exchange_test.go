@@ -374,3 +374,36 @@ func TestImportChildFlowRejectsBadPayload(t *testing.T) {
 		t.Fatal("expected error for unknown child flow")
 	}
 }
+
+func TestRewriteDefDataRemapsReferencesOnlyWhenIDsExist(t *testing.T) {
+	data := map[string]any{
+		"nodes": []any{
+			map[string]any{"id": "tcp1", "type": "tcpIn", "data": map[string]any{"server": "server"}},
+			map[string]any{"id": "tcpReq1", "type": "tcpRequest", "data": map[string]any{"server": "server"}},
+			map[string]any{"id": "ws1", "type": "websocketIn", "data": map[string]any{"server": "cfg1"}},
+			map[string]any{"id": "modbus1", "type": "modbus-read", "data": map[string]any{"server": "cfg1"}},
+		},
+	}
+	out := rewriteDefData(data,
+		map[string]string{"tcp1": "tcp-new", "tcpReq1": "tcp-request-new", "ws1": "ws-new", "modbus1": "modbus-new"},
+		map[string]string{},
+		map[string]string{"cfg1": "shared-config-new", "server": "colliding-node-new"},
+	)
+	nodes := out["nodes"].([]any)
+	tcp := nodes[0].(map[string]any)["data"].(map[string]any)
+	tcpRequest := nodes[1].(map[string]any)["data"].(map[string]any)
+	ws := nodes[2].(map[string]any)["data"].(map[string]any)
+	modbus := nodes[3].(map[string]any)["data"].(map[string]any)
+	if tcp["server"] != "server" {
+		t.Fatalf("tcpIn mode rewritten to %#v", tcp["server"])
+	}
+	if tcpRequest["server"] != "server" {
+		t.Fatalf("tcpRequest host rewritten to %#v", tcpRequest["server"])
+	}
+	if ws["server"] != "shared-config-new" {
+		t.Fatalf("websocketIn config reference not remapped: %#v", ws["server"])
+	}
+	if modbus["server"] != "shared-config-new" {
+		t.Fatalf("modbus client reference not remapped: %#v", modbus["server"])
+	}
+}

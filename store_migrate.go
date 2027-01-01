@@ -77,12 +77,7 @@ func (st *Store) MigrateWorkflowBlobAttributes(ctx context.Context) (int, error)
 				}
 				node := nodeFromJSON(j).SetWorkflowID(workflowID).SetID(newID)
 				if len(nodeIDMap) > 0 {
-					data := node.GetData()
-					for _, key := range nodeRefKeys {
-						if rv, ok := data[key]; ok {
-							data[key] = remapIDRefs(rv, nodeIDMap)
-						}
-					}
+					remapNodeDataIDRefs(node.GetType(), node.GetData(), nodeIDMap)
 				}
 				// Legacy blobs may carry plaintext credential values —
 				// move them into credential entities (sentinel markers

@@ -406,11 +406,7 @@ func remapImportedWorkflowIDs(w WorkflowInterface) {
 			continue
 		}
 		data := n.GetData()
-		for _, key := range nodeRefKeys {
-			if rv, ok := data[key]; ok {
-				data[key] = remapIDRefs(rv, nodeIDs)
-			}
-		}
+		remapNodeDataIDRefs(n.GetType(), data, nodeIDs)
 		if IsComponentInstance(n.GetType()) {
 			old := strings.TrimPrefix(n.GetType(), componentTypePrefix)
 			if mapped, ok := defIDs[old]; ok {

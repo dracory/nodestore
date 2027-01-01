@@ -586,6 +586,58 @@ func TestNodeREDMySQLConfigSharedWithSubflowImport(t *testing.T) {
 	}
 }
 
+// TestNodeREDTCPLiteralsSurviveIDCollision verifies TCP server/client
+// literals are not mistaken for node references even when they exactly
+// match a top-level node id, while websocket and contrib configuration
+// references on the same keys still follow their remapped config nodes.
+func TestNodeREDTCPLiteralsSurviveIDCollision(t *testing.T) {
+	flowJSON := `[
+		{"id":"tab1","type":"tab","label":"Main"},
+		{"id":"server","type":"debug","z":"tab1","wires":[[]]},
+		{"id":"wscfg","type":"websocket-listener","path":"/ws"},
+		{"id":"mbcfg","type":"modbus-client","name":"plc"},
+		{"id":"defTCP","type":"subflow","name":"TCP","in":[],"out":[],"env":[]},
+		{"id":"tcpIn1","type":"tcp in","z":"defTCP","server":"server","port":"5000","wires":[[]]},
+		{"id":"tcpReq1","type":"tcp request","z":"defTCP","server":"server","port":"5000","wires":[[]]},
+		{"id":"wsIn1","type":"websocket in","z":"defTCP","server":"wscfg","wires":[[]]},
+		{"id":"mbRead1","type":"modbus-read","z":"defTCP","server":"mbcfg","wires":[[]]},
+		{"id":"inst","type":"subflow:defTCP","z":"tab1","wires":[[]]}
+	]`
+
+	w, err := ImportNodeRED([]byte(flowJSON))
+	if err != nil {
+		t.Fatalf("import failed: %v", err)
+	}
+	def := nodeByType(w, componentDefNodeType)
+	wsConfig := nodeByType(w, "websocketListener")
+	modbusConfig := nodeByType(w, "modbus-client")
+	if def == nil || wsConfig == nil || modbusConfig == nil {
+		t.Fatalf("import incomplete: def %p websocket config %p modbus config %p", def, wsConfig, modbusConfig)
+	}
+
+	innerData := map[string]map[string]any{}
+	for _, raw := range arrayOf(def.GetData()["nodes"]) {
+		inner, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		data, _ := inner["data"].(map[string]any)
+		innerData[stringOf(inner["type"])] = data
+	}
+	if got := stringOf(innerData["tcpIn"]["server"]); got != "server" {
+		t.Fatalf("tcpIn mode = %q, want literal server", got)
+	}
+	if got := stringOf(innerData["tcpRequest"]["server"]); got != "server" {
+		t.Fatalf("tcpRequest host = %q, want literal server", got)
+	}
+	if got := stringOf(innerData["websocketIn"]["server"]); got != wsConfig.GetID() {
+		t.Fatalf("websocketIn server ref = %q, want remapped config id %q", got, wsConfig.GetID())
+	}
+	if got := stringOf(innerData["modbus-read"]["server"]); got != modbusConfig.GetID() {
+		t.Fatalf("modbus server ref = %q, want remapped config id %q", got, modbusConfig.GetID())
+	}
+}
+
 // TestNodeREDComponentInstanceBoundaryRoundTrip proves the semantic
 // boundary mapping in both directions: external Node-RED subflow:<id>
 // instances import as canonical component:<id> instances remapped to the
