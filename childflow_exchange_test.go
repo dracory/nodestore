@@ -374,3 +374,26 @@ func TestImportChildFlowRejectsBadPayload(t *testing.T) {
 		t.Fatal("expected error for unknown child flow")
 	}
 }
+
+func TestRewriteDefDataDoesNotTreatTCPModeAsReference(t *testing.T) {
+	data := map[string]any{
+		"nodes": []any{
+			map[string]any{"id": "tcp1", "type": "tcpIn", "data": map[string]any{"server": "server"}},
+			map[string]any{"id": "ws1", "type": "websocketIn", "data": map[string]any{"server": "server"}},
+		},
+	}
+	out := rewriteDefData(data,
+		map[string]string{"tcp1": "tcp-new", "ws1": "ws-new"},
+		map[string]string{},
+		map[string]string{"server": "shared-config-new"},
+	)
+	nodes := out["nodes"].([]any)
+	tcp := nodes[0].(map[string]any)["data"].(map[string]any)
+	ws := nodes[1].(map[string]any)["data"].(map[string]any)
+	if tcp["server"] != "server" {
+		t.Fatalf("tcpIn mode rewritten to %#v", tcp["server"])
+	}
+	if ws["server"] != "shared-config-new" {
+		t.Fatalf("websocketIn config reference not remapped: %#v", ws["server"])
+	}
+}

@@ -244,12 +244,40 @@ func flowEntity(w WorkflowInterface, ref string) map[string]any {
 // (MySQLdatabase config refs).
 var nodeRefKeys = []string{"links", "nodes", "link", "broker", "tls", "server", "client", "mydb"}
 
+// nodeDataKeyIsIDRef reports whether key carries a node-id reference for
+// nodeType. Key names are not globally unambiguous in Node-RED: tcpIn uses
+// "server" for its listen/client mode, while websocket in/out use the same
+// key for a websocketListener config-node reference.
+func nodeDataKeyIsIDRef(nodeType, key string) bool {
+	switch key {
+	case "server", "client":
+		return strings.HasPrefix(strings.ToLower(nodeType), "websocket")
+	default:
+		return true
+	}
+}
+
+// remapNodeDataIDRefs rewrites the reference fields of one node Data map.
+func remapNodeDataIDRefs(nodeType string, data map[string]any, idMap map[string]string) {
+	for _, key := range nodeRefKeys {
+		if !nodeDataKeyIsIDRef(nodeType, key) {
+			continue
+		}
+		if rv, ok := data[key]; ok {
+			data[key] = remapIDRefs(rv, idMap)
+		}
+	}
+}
+
 // collectIDRefs extracts the node ids a node's Data references through
 // nodeRefKeys (ids may be a string, a comma-separated string, or an
 // array).
-func collectIDRefs(data map[string]any) []string {
+func collectIDRefs(nodeType string, data map[string]any) []string {
 	var out []string
 	for _, key := range nodeRefKeys {
+		if !nodeDataKeyIsIDRef(nodeType, key) {
+			continue
+		}
 		raw, ok := data[key]
 		if !ok {
 			continue
@@ -530,7 +558,7 @@ func ExportComponentDef(w WorkflowInterface, defID string) (*ChildFlowExport, er
 func externalRefWarnings(nodes []NodeInterface, inFlow map[string]bool) []string {
 	var warnings []string
 	for _, n := range nodes {
-		for _, ref := range collectIDRefs(n.GetData()) {
+		for _, ref := range collectIDRefs(n.GetType(), n.GetData()) {
 			if !inFlow[ref] {
 				warnings = append(warnings, fmt.Sprintf(
 					"node %q (%s) references external node %q — the reference is kept but will dangle unless the target workflow contains it",
@@ -633,11 +661,7 @@ func rewriteDefData(data map[string]any, innerIDs, defIDs, outerIDs map[string]s
 			}
 		}
 		if nd, ok := m["data"].(map[string]any); ok {
-			for _, key := range nodeRefKeys {
-				if rv, ok := nd[key]; ok {
-					nd[key] = remapIDRefs(rv, refIDs)
-				}
-			}
+			remapNodeDataIDRefs(stringOf(m["type"]), nd, refIDs)
 		}
 		innerNodes = append(innerNodes, m)
 	}
@@ -758,12 +782,8 @@ func ImportChildFlow(w WorkflowInterface, raw []byte) ([]string, error) {
 
 	for _, n := range payload.Nodes {
 		data := cloneDataMap(n.GetData())
-		for _, key := range nodeRefKeys {
-			if rv, ok := data[key]; ok {
-				data[key] = remapIDRefs(rv, nodeIDs)
-			}
-		}
 		typ := n.GetType()
+		remapNodeDataIDRefs(typ, data, nodeIDs)
 		if IsComponentInstance(typ) {
 			old := strings.TrimPrefix(typ, componentTypePrefix)
 			if mapped, hit := defIDs[old]; hit {
@@ -783,7 +803,7 @@ func ImportChildFlow(w WorkflowInterface, raw []byte) ([]string, error) {
 		// nor against the target workflow — the dangling half of the
 		// keep-and-warn policy. Checked on the original (pre-remap)
 		// ids: nodeIDs keys are the payload's old ids.
-		for _, ref := range collectIDRefs(n.GetData()) {
+		for _, ref := range collectIDRefs(n.GetType(), n.GetData()) {
 			if _, internal := nodeIDs[ref]; !internal && !existing[ref] {
 				warnings = append(warnings, fmt.Sprintf(
 					"node %q (%s) references node %q, which exists neither in the payload nor in this workflow",
