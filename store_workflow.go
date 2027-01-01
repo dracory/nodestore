@@ -8,6 +8,7 @@ import (
 	"sort"
 
 	"github.com/dracory/entitystore"
+	"github.com/google/uuid"
 )
 
 func (st *Store) WorkflowCount(ctx context.Context, query WorkflowQueryInterface) (int64, error) {
@@ -470,6 +471,10 @@ func dedupeChildren[T interface{ GetID() string }](items []T) []T {
 	return out
 }
 
+func workflowOwnershipAttributeID(entityID string) string {
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte(entityID+"\x00"+ATTRIBUTE_WORKFLOW_ID)).String()
+}
+
 // claimWorkflowChildren atomically attaches pre-existing child rows to the
 // workflow before they are updated. childEntityClaims only observes ownership;
 // this write is the actual claim. A missing workflow_id row is inserted under
@@ -498,6 +503,11 @@ func (st *Store) claimWorkflowChildren(ctx context.Context, workflowID string, c
 				SetEntityID(id).
 				SetKey(ATTRIBUTE_WORKFLOW_ID).
 				SetValue(workflowID)
+			// Older attribute tables can lack the composite
+			// (entity_id, attribute_key) unique index. The deterministic
+			// primary key still makes concurrent first-time ownership
+			// inserts conflict with each other on those tables.
+			attr.SetID(workflowOwnershipAttributeID(id))
 			if err := st.entityStore.AttributeCreate(ctx, attr); err != nil {
 				return fmt.Errorf("workflow child %s: claim ownership: %w", id, err)
 			}
