@@ -62,19 +62,23 @@ func (st *Store) WorkflowCreate(ctx context.Context, workflow WorkflowInterface)
 	// cannot leave a parent workflow with an incomplete graph. Orphan claims
 	// are resolved inside the transaction too: ownership is not committed
 	// until the import commits, so a pre-transaction claim can be stale.
-	return st.entityStore.Transaction(ctx, func(txEntityStore entitystore.StoreInterface) error {
-		txStore := &Store{
-			entityStore:      txEntityStore,
-			credentialCipher: st.credentialCipher,
-			debugEnabled:     st.debugEnabled,
-			logger:           st.logger,
-		}
+	return transactionWithBusyRetry(ctx, st.entityStore, func(txEntityStore entitystore.StoreInterface) error {
+		txStore := st.storeForTransaction(txEntityStore)
 		nodes, edges, claims, err := txStore.prepareWorkflowChildren(ctx, impl.entity.GetID(), nodes, edges, nil, nil)
 		if err != nil {
 			return err
 		}
 		return txStore.workflowCreateInTransaction(ctx, impl, attrs, nodes, edges, claims)
 	})
+}
+
+func (st *Store) storeForTransaction(txEntityStore entitystore.StoreInterface) *Store {
+	return &Store{
+		entityStore:      txEntityStore,
+		credentialCipher: st.credentialCipher,
+		debugEnabled:     st.debugEnabled,
+		logger:           st.logger,
+	}
 }
 
 func (st *Store) workflowCreateInTransaction(ctx context.Context, impl *workflowImplementation, attrs map[string]string, nodes []*nodeImplementation, edges []*edgeImplementation, claims map[string]string) error {
@@ -221,32 +225,40 @@ func (st *Store) WorkflowUpdate(ctx context.Context, workflow WorkflowInterface)
 		return err
 	}
 
-	// Snapshot existing children so removed ones get deleted and the
-	// diff decides which survivors actually need writes — unchanged
-	// children are skipped entirely instead of being rewritten on every
-	// save (a full-document update of a large workflow is thousands of
-	// queries on remote databases).
-	existingNodes, existingEdges, err := st.workflowChildrenByID(ctx, impl.entity.GetID())
-	if err != nil {
-		return err
-	}
-	nodes, edges, claims, err := st.prepareWorkflowChildren(ctx, impl.entity.GetID(), nodes, edges, existingNodes, existingEdges)
-	if err != nil {
-		return err
-	}
+	// Snapshot and write children in one transaction. Besides avoiding
+	// partial saves, this keeps orphan ownership claims uncommitted until
+	// every child write succeeds — a failed update must not attach rows with
+	// their old settings to the workflow.
+	return transactionWithBusyRetry(ctx, st.entityStore, func(txEntityStore entitystore.StoreInterface) error {
+		txStore := st.storeForTransaction(txEntityStore)
 
-	if err := st.entityStore.EntityUpdate(ctx, impl.entity); err != nil {
-		return err
-	}
-	if err := st.entityAttributesReplace(ctx, impl.entity.GetID(), attrs, workflowManagedAttributes); err != nil {
-		return err
-	}
-	stampViewGroupMembership(impl, nodes)
-	if err := st.persistWorkflowChildren(ctx, impl.entity.GetID(), nodes, edges, existingNodes, existingEdges, claims); err != nil {
-		return err
-	}
-	// P5: view.groups → node_group entities (see WorkflowCreate).
-	return st.syncWorkflowGroups(ctx, impl)
+		// Snapshot existing children so removed ones get deleted and the
+		// diff decides which survivors actually need writes — unchanged
+		// children are skipped entirely instead of being rewritten on every
+		// save (a full-document update of a large workflow is thousands of
+		// queries on remote databases).
+		existingNodes, existingEdges, err := txStore.workflowChildrenByID(ctx, impl.entity.GetID())
+		if err != nil {
+			return err
+		}
+		nodes, edges, claims, err := txStore.prepareWorkflowChildren(ctx, impl.entity.GetID(), nodes, edges, existingNodes, existingEdges)
+		if err != nil {
+			return err
+		}
+
+		if err := txStore.entityStore.EntityUpdate(ctx, impl.entity); err != nil {
+			return err
+		}
+		if err := txStore.entityAttributesReplace(ctx, impl.entity.GetID(), attrs, workflowManagedAttributes); err != nil {
+			return err
+		}
+		stampViewGroupMembership(impl, nodes)
+		if err := txStore.persistWorkflowChildren(ctx, impl.entity.GetID(), nodes, edges, existingNodes, existingEdges, claims); err != nil {
+			return err
+		}
+		// P5: view.groups → node_group entities (see WorkflowCreate).
+		return txStore.syncWorkflowGroups(ctx, impl)
+	})
 }
 
 // stampViewGroupMembership resolves view["groups"] membership onto the

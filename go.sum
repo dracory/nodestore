@@ -14,8 +14,8 @@ github.com/coder/websocket v1.8.15 h1:6B2JPeOGlpff2Uz6vOEH1Vzpi0iUz20A+lPVhPHtNU
 github.com/coder/websocket v1.8.15/go.mod h1:NX3SzP+inril6yawo5CQXx8+fk145lPDC6pumgx0mVg=
 github.com/dracory/dataobject v1.8.1 h1:SmueGjpWWKA+/prMONgt+i8qOkGy4+RzXwOUVQlwb/A=
 github.com/dracory/dataobject v1.8.1/go.mod h1:R6COTPNDPMBBsIKjBHE+M04K53VUYwzR8vln/FEKqzo=
-github.com/dracory/entitystore v1.29.0 h1:kzCGTPP5kBzy2oMIBDxopktnyDDsPZDsDPvLy8rr8fc=
-github.com/dracory/entitystore v1.29.0/go.mod h1:lzGz3QFfdmyD7JqQdWyulLkXdbfulFy4f51A+w3pi4g=
+github.com/dracory/entitystore v1.29.1 h1:XVSx/HBkqZzrcpPzWaexvGU8OEewKJsiEujei2YzlMw=
+github.com/dracory/entitystore v1.29.1/go.mod h1:lzGz3QFfdmyD7JqQdWyulLkXdbfulFy4f51A+w3pi4g=
 github.com/dracory/neat v0.70.0 h1:iu8syvo9cKaFDNZSDhz/VY8lyg0Kr7yXkLYd1ZniCEw=
 github.com/dracory/neat v0.70.0/go.mod h1:kd+rJzYAm+p0KjfhNErVqP8GIvoqCdCMDpX4aMHLyig=
 github.com/dromara/carbon/v2 v2.7.3 h1:V4rvWPc8TDS6cJsDz5h2GxfVg6tM5w3JNZisNLrnnlc=

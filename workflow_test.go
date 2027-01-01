@@ -499,3 +499,72 @@ func TestWorkflowCreateAdoptsUnownedStandaloneChild(t *testing.T) {
 		t.Fatalf("standalone node owner=%q, want %q", node.GetWorkflowID(), workflow.GetID())
 	}
 }
+
+type failNodeUpdateEntityStore struct {
+	entitystore.StoreInterface
+	nodeID string
+	err    error
+}
+
+func (s *failNodeUpdateEntityStore) EntityUpdate(ctx context.Context, entity entitystore.EntityInterface) error {
+	if entity.GetType() == EntityTypeNode && entity.GetID() == s.nodeID {
+		return s.err
+	}
+	return s.StoreInterface.EntityUpdate(ctx, entity)
+}
+
+func (s *failNodeUpdateEntityStore) Transaction(ctx context.Context, txFunc func(entitystore.StoreInterface) error) error {
+	return s.StoreInterface.Transaction(ctx, func(txStore entitystore.StoreInterface) error {
+		return txFunc(&failNodeUpdateEntityStore{StoreInterface: txStore, nodeID: s.nodeID, err: s.err})
+	})
+}
+
+// TestWorkflowUpdateRollsBackFailedChildClaims proves a failed update does
+// not attach unowned children whose settings were never saved. Ownership is
+// claimed before the failing write inside the transaction; without the
+// transaction rollback the standalone node would keep its new owner.
+func TestWorkflowUpdateRollsBackFailedChildClaims(t *testing.T) {
+	base := initTestStore(t)
+	ctx := context.Background()
+
+	workflow := NewWorkflow("Atomic Update")
+	workflow.AddNode(NewNode("failing-node", "inject"))
+	if err := base.WorkflowCreate(ctx, workflow); err != nil {
+		t.Fatal("create workflow:", err)
+	}
+	if err := base.NodeCreate(ctx, NewNode("unattached-node", "debug")); err != nil {
+		t.Fatal("create standalone node:", err)
+	}
+
+	loaded, err := base.WorkflowFindByID(ctx, workflow.GetID())
+	if err != nil {
+		t.Fatal("load workflow:", err)
+	}
+	loaded.FindNodeByID("failing-node").SetPosition(20, 20)
+	loaded.AddNode(NewNode("unattached-node", "debug"))
+
+	injected := errors.New("injected node update failure")
+	failStore := &failNodeUpdateEntityStore{
+		StoreInterface: base.GetEntityStore(),
+		nodeID:         "failing-node",
+		err:            injected,
+	}
+	store, err := NewStore(NewStoreOptions{EntityStore: failStore})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WorkflowUpdate(ctx, loaded); !errors.Is(err, injected) {
+		t.Fatalf("WorkflowUpdate error = %v, want injected failure", err)
+	}
+
+	node, err := base.NodeFindByID(ctx, "unattached-node")
+	if err != nil {
+		t.Fatal("find standalone node:", err)
+	}
+	if node == nil {
+		t.Fatal("standalone node missing after failed update")
+	}
+	if node.GetWorkflowID() != "" {
+		t.Fatalf("failed update attached node to %q", node.GetWorkflowID())
+	}
+}
