@@ -602,10 +602,19 @@ func remapIDRefs(v any, idMap map[string]string) any {
 // node gets a new id (innerIDs), internal edges and in/out port wires
 // follow, inner node-id refs are rewritten, and nested
 // "component:<defID>" instances follow the definition id map.
-func rewriteDefData(data map[string]any, innerIDs, defIDs map[string]string) map[string]any {
+func rewriteDefData(data map[string]any, innerIDs, defIDs, outerIDs map[string]string) map[string]any {
 	out := map[string]any{}
 	for k, v := range data {
 		out[k] = v
+	}
+	// Internal ids win over outer/top-level ids on collision; outer ids cover
+	// shared configuration nodes referenced from inside a definition.
+	refIDs := make(map[string]string, len(outerIDs)+len(innerIDs))
+	for oldID, newID := range outerIDs {
+		refIDs[oldID] = newID
+	}
+	for oldID, newID := range innerIDs {
+		refIDs[oldID] = newID
 	}
 
 	var innerNodes []any
@@ -626,7 +635,7 @@ func rewriteDefData(data map[string]any, innerIDs, defIDs map[string]string) map
 		if nd, ok := m["data"].(map[string]any); ok {
 			for _, key := range nodeRefKeys {
 				if rv, ok := nd[key]; ok {
-					nd[key] = remapIDRefs(rv, innerIDs)
+					nd[key] = remapIDRefs(rv, refIDs)
 				}
 			}
 		}
@@ -718,6 +727,11 @@ func ImportChildFlow(w WorkflowInterface, raw []byte) ([]string, error) {
 		enabled = en
 	}
 
+	nodeIDs := map[string]string{}
+	for _, n := range payload.Nodes {
+		nodeIDs[n.GetID()] = generateID()
+	}
+
 	// Definitions first: instance types reference their new ids.
 	defIDs := map[string]string{}
 	for _, d := range payload.Defs {
@@ -734,13 +748,9 @@ func ImportChildFlow(w WorkflowInterface, raw []byte) ([]string, error) {
 		}
 		w.AddNode(NewNode(defIDs[d.GetID()], componentDefNodeType).
 			SetPosition(d.GetPositionX(), d.GetPositionY()).
-			SetData(rewriteDefData(d.GetData(), innerIDs, defIDs)))
+			SetData(rewriteDefData(d.GetData(), innerIDs, defIDs, nodeIDs)))
 	}
 
-	nodeIDs := map[string]string{}
-	for _, n := range payload.Nodes {
-		nodeIDs[n.GetID()] = generateID()
-	}
 	existing := map[string]bool{}
 	for _, n := range w.GetNodes() {
 		existing[n.GetID()] = true

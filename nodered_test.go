@@ -551,6 +551,41 @@ func TestNodeREDMySQLConfigInsideSubflowImport(t *testing.T) {
 	}
 }
 
+// TestNodeREDMySQLConfigSharedWithSubflowImport verifies references from
+// inside a subflow can resolve to a shared top-level config node after both
+// sides are re-minted. Local inner ids still take precedence; this covers the
+// common Node-RED pattern of one global database shared by subflows.
+func TestNodeREDMySQLConfigSharedWithSubflowImport(t *testing.T) {
+	flowJSON := `[
+		{"id":"tab1","type":"tab","label":"Main"},
+		{"id":"cfgShared","type":"MySQLdatabase","host":"db.example.com","port":"3306","db":"app"},
+		{"id":"defShared","type":"subflow","name":"Query","in":[],"out":[],"env":[]},
+		{"id":"queryInner","type":"mysql","z":"defShared","mydb":"cfgShared","wires":[[]]}
+	]`
+
+	w, err := ImportNodeRED([]byte(flowJSON))
+	if err != nil {
+		t.Fatalf("import failed: %v", err)
+	}
+	config := nodeByType(w, "MySQLdatabase")
+	def := nodeByType(w, componentDefNodeType)
+	if config == nil || def == nil {
+		t.Fatalf("shared mysql import incomplete: config %p def %p", config, def)
+	}
+	var mydb string
+	for _, raw := range arrayOf(def.GetData()["nodes"]) {
+		inner, ok := raw.(map[string]any)
+		if !ok || stringOf(inner["type"]) != "mysql" {
+			continue
+		}
+		data, _ := inner["data"].(map[string]any)
+		mydb = stringOf(data["mydb"])
+	}
+	if mydb != config.GetID() {
+		t.Fatalf("inner mysql mydb ref = %q, want remapped shared config id %q", mydb, config.GetID())
+	}
+}
+
 // TestNodeREDComponentInstanceBoundaryRoundTrip proves the semantic
 // boundary mapping in both directions: external Node-RED subflow:<id>
 // instances import as canonical component:<id> instances remapped to the
