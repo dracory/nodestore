@@ -457,6 +457,100 @@ func TestNodeREDMQTTBrokerImport(t *testing.T) {
 	}
 }
 
+// TestNodeREDMySQLConfigImport verifies a Node-RED MySQLdatabase config
+// node and the mysql query node's mydb reference survive import as a
+// connected pair after ids are re-minted.
+func TestNodeREDMySQLConfigImport(t *testing.T) {
+	flowJSON := `[
+		{"id":"tab1","type":"tab","label":"Main"},
+		{"id":"cfg1","type":"MySQLdatabase","host":"db.example.com","port":"3306","db":"app","tz":"+00:00","charset":"utf8mb4"},
+		{"id":"query1","type":"mysql","z":"tab1","mydb":"cfg1","wires":[[]]}
+	]`
+
+	w, err := ImportNodeRED([]byte(flowJSON))
+	if err != nil {
+		t.Fatalf("import failed: %v", err)
+	}
+	config := nodeByType(w, "MySQLdatabase")
+	query := nodeByType(w, "mysql")
+	if config == nil || query == nil {
+		t.Fatalf("mysql nodes missing after import: config %p query %p", config, query)
+	}
+	if config.GetID() == "cfg1" {
+		t.Fatal("config node id was not re-minted")
+	}
+	if stringOf(query.GetData()["mydb"]) != config.GetID() {
+		t.Fatalf("mysql mydb ref = %v, want remapped config id %v", query.GetData()["mydb"], config.GetID())
+	}
+}
+
+// TestNodeREDMySQLConfigFragmentImport covers the selection-fragment
+// shape: no tab object is present and the regular node's z is empty or
+// dangling, but config references must still be remapped as a pair.
+func TestNodeREDMySQLConfigFragmentImport(t *testing.T) {
+	flowJSON := `[
+		{"id":"cfgFrag","type":"MySQLdatabase","host":"db.example.com","port":"3306","db":"app"},
+		{"id":"queryFrag","type":"mysql","mydb":"cfgFrag","wires":[[]]}
+	]`
+
+	w, err := ImportNodeRED([]byte(flowJSON))
+	if err != nil {
+		t.Fatalf("fragment import failed: %v", err)
+	}
+	config := nodeByType(w, "MySQLdatabase")
+	query := nodeByType(w, "mysql")
+	if config == nil || query == nil {
+		t.Fatalf("fragment mysql nodes missing after import: config %p query %p", config, query)
+	}
+	if stringOf(query.GetData()["mydb"]) != config.GetID() {
+		t.Fatalf("fragment mysql mydb ref = %v, want remapped config id %v", query.GetData()["mydb"], config.GetID())
+	}
+}
+
+// TestNodeREDMySQLConfigInsideSubflowImport verifies mydb references are
+// remapped inside component definitions too. Expansion instantiates the
+// stored inner graph verbatim, so a dangling source id here would make
+// the mysql node unable to resolve its config at deploy time.
+func TestNodeREDMySQLConfigInsideSubflowImport(t *testing.T) {
+	flowJSON := `[
+		{"id":"tab1","type":"tab","label":"Main"},
+		{"id":"defX","type":"subflow","name":"Query","in":[],"out":[],"env":[]},
+		{"id":"cfgInner","type":"MySQLdatabase","z":"defX","host":"db.example.com","port":"3306","db":"app"},
+		{"id":"queryInner","type":"mysql","z":"defX","mydb":"cfgInner","wires":[[]]}
+	]`
+
+	w, err := ImportNodeRED([]byte(flowJSON))
+	if err != nil {
+		t.Fatalf("import failed: %v", err)
+	}
+	def := nodeByType(w, componentDefNodeType)
+	if def == nil {
+		t.Fatal("component definition missing")
+	}
+	ids := map[string]string{}
+	types := map[string]string{}
+	for _, raw := range arrayOf(def.GetData()["nodes"]) {
+		inner, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		types[stringOf(inner["type"])] = stringOf(inner["id"])
+		data, _ := inner["data"].(map[string]any)
+		if stringOf(inner["type"]) == "mysql" {
+			ids["mydb"] = stringOf(data["mydb"])
+		}
+	}
+	if types["MySQLdatabase"] == "" || types["mysql"] == "" {
+		t.Fatalf("inner mysql nodes missing: %v", def.GetData()["nodes"])
+	}
+	if types["MySQLdatabase"] == "cfgInner" {
+		t.Fatal("inner config node id was not re-minted")
+	}
+	if ids["mydb"] != types["MySQLdatabase"] {
+		t.Fatalf("inner mysql mydb ref = %q, want remapped config id %q", ids["mydb"], types["MySQLdatabase"])
+	}
+}
+
 // TestNodeREDComponentInstanceBoundaryRoundTrip proves the semantic
 // boundary mapping in both directions: external Node-RED subflow:<id>
 // instances import as canonical component:<id> instances remapped to the
