@@ -57,20 +57,21 @@ func (st *Store) WorkflowCreate(ctx context.Context, workflow WorkflowInterface)
 	if err != nil {
 		return err
 	}
-	nodes, edges, claims, err := st.prepareWorkflowChildren(ctx, impl.entity.GetID(), nodes, edges, nil, nil)
-	if err != nil {
-		return err
-	}
-
 	// The workflow row, its attributes, and all child rows are one logical
 	// import. Keep them in one transaction so a large or invalid child write
-	// cannot leave a parent workflow with an incomplete graph.
+	// cannot leave a parent workflow with an incomplete graph. Orphan claims
+	// are resolved inside the transaction too: ownership is not committed
+	// until the import commits, so a pre-transaction claim can be stale.
 	return st.entityStore.Transaction(ctx, func(txEntityStore entitystore.StoreInterface) error {
 		txStore := &Store{
 			entityStore:      txEntityStore,
 			credentialCipher: st.credentialCipher,
 			debugEnabled:     st.debugEnabled,
 			logger:           st.logger,
+		}
+		nodes, edges, claims, err := txStore.prepareWorkflowChildren(ctx, impl.entity.GetID(), nodes, edges, nil, nil)
+		if err != nil {
+			return err
 		}
 		return txStore.workflowCreateInTransaction(ctx, impl, attrs, nodes, edges, claims)
 	})
@@ -380,6 +381,9 @@ func (st *Store) persistWorkflowChildren(ctx context.Context, workflowID string,
 	existingNodes map[string]*nodeImplementation, existingEdges map[string]*edgeImplementation,
 	claims map[string]string) error {
 
+	if err := st.claimWorkflowChildren(ctx, workflowID, claims); err != nil {
+		return err
+	}
 	for _, node := range nodes {
 		node.SetWorkflowID(workflowID)
 		if existing, ok := existingNodes[node.GetID()]; ok {
@@ -452,6 +456,58 @@ func dedupeChildren[T interface{ GetID() string }](items []T) []T {
 		out = append(out, item)
 	}
 	return out
+}
+
+// claimWorkflowChildren atomically attaches pre-existing child rows to the
+// workflow before they are updated. childEntityClaims only observes ownership;
+// this write is the actual claim. A missing workflow_id row is inserted under
+// the attribute table's unique (entity_id, attribute_key) key, and an empty
+// owner is claimed by compare-and-swap, so a concurrent import cannot repeat
+// the same stale ownership check and overwrite the first owner after it
+// commits. Claim ids are sorted so concurrent multi-child imports write the
+// rows in one deterministic order.
+func (st *Store) claimWorkflowChildren(ctx context.Context, workflowID string, claims map[string]string) error {
+	if len(claims) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(claims))
+	for id := range claims {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	for _, id := range ids {
+		ownerAttr, err := st.entityStore.AttributeFind(ctx, id, ATTRIBUTE_WORKFLOW_ID)
+		if err != nil {
+			return fmt.Errorf("workflow child %s: read ownership claim: %w", id, err)
+		}
+		if ownerAttr == nil {
+			attr := entitystore.NewAttribute().
+				SetEntityID(id).
+				SetKey(ATTRIBUTE_WORKFLOW_ID).
+				SetValue(workflowID)
+			if err := st.entityStore.AttributeCreate(ctx, attr); err != nil {
+				return fmt.Errorf("workflow child %s: claim ownership: %w", id, err)
+			}
+			continue
+		}
+
+		owner := ownerAttr.GetValue()
+		if owner == workflowID {
+			continue
+		}
+		if owner != "" {
+			return fmt.Errorf("workflow child %s: id already used by workflow %s", id, owner)
+		}
+		claimed, err := st.entityStore.AttributeCompareAndSwap(ctx, id, ATTRIBUTE_WORKFLOW_ID, "", workflowID)
+		if err != nil {
+			return fmt.Errorf("workflow child %s: claim ownership: %w", id, err)
+		}
+		if !claimed {
+			return fmt.Errorf("workflow child %s: ownership changed during import", id)
+		}
+	}
+	return nil
 }
 
 // childEntityClaims resolves desired children that are missing from the

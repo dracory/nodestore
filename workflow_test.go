@@ -390,3 +390,112 @@ func TestWorkflowUpdateRejectsForeignChildBeforeWrite(t *testing.T) {
 		t.Fatalf("rejected update still wrote children: nodes=%d", len(reloaded.GetNodes()))
 	}
 }
+
+// staleOwnershipEntityStore simulates the stale snapshot a concurrent import
+// can read after another transaction has claimed an orphan but before that
+// transaction's ownership write is visible to it.
+type staleOwnershipEntityStore struct {
+	entitystore.StoreInterface
+	childID string
+}
+
+func (s *staleOwnershipEntityStore) EntityList(ctx context.Context, query entitystore.EntityQueryInterface) ([]entitystore.EntityInterface, error) {
+	entities, err := s.StoreInterface.EntityList(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	for i, entity := range entities {
+		if entity.GetID() != s.childID {
+			continue
+		}
+		data := make(map[string]string, len(entity.Data()))
+		for key, value := range entity.Data() {
+			data[key] = value
+		}
+		delete(data, ATTRIBUTE_WORKFLOW_ID)
+		entities[i] = entitystore.NewEntityFromExistingData(data)
+	}
+	return entities, nil
+}
+
+func (s *staleOwnershipEntityStore) AttributeFind(ctx context.Context, entityID string, attributeKey string) (entitystore.AttributeInterface, error) {
+	if entityID == s.childID && attributeKey == ATTRIBUTE_WORKFLOW_ID {
+		return nil, nil
+	}
+	return s.StoreInterface.AttributeFind(ctx, entityID, attributeKey)
+}
+
+func (s *staleOwnershipEntityStore) Transaction(ctx context.Context, txFunc func(entitystore.StoreInterface) error) error {
+	return s.StoreInterface.Transaction(ctx, func(txStore entitystore.StoreInterface) error {
+		return txFunc(&staleOwnershipEntityStore{StoreInterface: txStore, childID: s.childID})
+	})
+}
+
+// TestWorkflowCreateRejectsStaleOrphanClaim proves an import cannot rely on
+// a stale orphan ownership read and overwrite a child another workflow has
+// already claimed. The wrapper hides the committed workflow_id value exactly
+// as a transaction snapshot can; the ownership write itself must then fail
+// atomically instead of replacing the first owner.
+func TestWorkflowCreateRejectsStaleOrphanClaim(t *testing.T) {
+	base := initTestStore(t)
+	ctx := context.Background()
+
+	owner := NewWorkflow("Owner")
+	owner.AddNode(NewNode("stale-shared-node", "inject"))
+	if err := base.WorkflowCreate(ctx, owner); err != nil {
+		t.Fatal("create owner:", err)
+	}
+
+	staleEntityStore := &staleOwnershipEntityStore{
+		StoreInterface: base.GetEntityStore(),
+		childID:        "stale-shared-node",
+	}
+	staleStore, err := NewStore(NewStoreOptions{EntityStore: staleEntityStore})
+	if err != nil {
+		t.Fatal(err)
+	}
+	challenger := NewWorkflow("Challenger")
+	challenger.AddNode(NewNode("stale-shared-node", "inject"))
+	if err := staleStore.WorkflowCreate(ctx, challenger); err == nil {
+		t.Fatal("stale import adopted an already-owned child")
+	}
+
+	node, err := base.NodeFindByID(ctx, "stale-shared-node")
+	if err != nil {
+		t.Fatal("find child:", err)
+	}
+	if node == nil {
+		t.Fatal("owner lost child after rejected stale import")
+	}
+	if node.GetWorkflowID() != owner.GetID() {
+		t.Fatalf("child owner=%q, want original workflow %q", node.GetWorkflowID(), owner.GetID())
+	}
+}
+
+// TestWorkflowCreateAdoptsUnownedStandaloneChild exercises the empty-owner
+// compare-and-swap path: standalone children are persisted with workflow_id
+// present but empty, unlike interrupted-write orphans that have no owner row.
+func TestWorkflowCreateAdoptsUnownedStandaloneChild(t *testing.T) {
+	store := initTestStore(t)
+	ctx := context.Background()
+
+	if err := store.NodeCreate(ctx, NewNode("standalone-node", "inject")); err != nil {
+		t.Fatal("create standalone node:", err)
+	}
+	workflow := NewWorkflow("Adopt Standalone")
+	workflow.AddNode(NewNode("standalone-node", "inject"))
+	if err := store.WorkflowCreate(ctx, workflow); err != nil {
+		t.Fatal("adopt standalone node:", err)
+	}
+
+	node, err := store.NodeFindByID(ctx, "standalone-node")
+	if err != nil {
+		t.Fatal("find node:", err)
+	}
+	if node == nil {
+		t.Fatal("standalone node missing after adoption")
+	}
+	if node.GetWorkflowID() != workflow.GetID() {
+		t.Fatalf("standalone node owner=%q, want %q", node.GetWorkflowID(), workflow.GetID())
+	}
+}
