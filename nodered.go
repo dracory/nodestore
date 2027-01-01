@@ -402,7 +402,7 @@ func remapImportedWorkflowIDs(w WorkflowInterface) {
 				}
 			}
 			n.SetID(defIDs[n.GetID()])
-			n.SetData(rewriteDefData(n.GetData(), innerIDs, defIDs))
+			n.SetData(rewriteDefData(n.GetData(), innerIDs, defIDs, nodeIDs))
 			continue
 		}
 		data := n.GetData()
